@@ -4,7 +4,7 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "Zmod Preprocess"
-# description = "Prepares G-code exported from OrcaSlicer for Zmod: thins out EXCLUDE_OBJECT_DEFINE outlines, adds the zmod_color_data line and the MD5 header. Replaces the zmod_preprocess post-processing script."
+# description = "Prepares G-code exported from OrcaSlicer for Zmod: thins out EXCLUDE_OBJECT_DEFINE outlines, moves the ETA/filament metadata and config to the top for the FlashForge screen, adds the zmod_color_data line and the MD5 header. Replaces the zmod_preprocess post-processing script."
 # author = "ghzserg, Namida Verasche aka ninjamida"
 # version = "1.0.0"
 # ///
@@ -15,7 +15,9 @@
 # OrcaSlicer plugin port of zmod-preprocess. Output matches the Go binary
 # (zmod_preprocess-*): LF line endings, simplified object outlines,
 # "; zmod_color_data" inserted before "; HEADER_BLOCK_END", and
-# "; MD5:<hash>" over the rest of the file prepended.
+# "; MD5:<hash>" over the rest of the file prepended. With -no-flashforge-layout
+# it matches the Go binary byte for byte; by default it also moves the ETA and
+# filament metadata, config and thumbnails to the top (orca2flashforge).
 #
 # Enable it in Process profile -> Others -> Slicing Pipeline Plugin, and remove
 # the old zmod_preprocess entry from Post-processing Scripts.
@@ -23,9 +25,11 @@
 # Config (Plugins dialog -> Config tab), the equivalents of the script keys:
 #   "simplify_objects": true   - false is -no-simplify-objects
 #   "tolerance": 0.2           - -simplify-objects=<mm>; 0 leaves the bounding rectangle
+#   "flashforge_layout": true  - false is -no-flashforge-layout
 #
 # The file still works as a classic post-processing script too:
-#   python zmod_preprocess.py [-simplify-objects=0.2] [-no-simplify-objects] <file.gcode>
+#   python zmod_preprocess.py [-simplify-objects=0.2] [-no-simplify-objects]
+#                             [-no-flashforge-layout] <file.gcode>
 
 import argparse
 import hashlib
@@ -41,6 +45,7 @@ except ImportError:  # running outside OrcaSlicer
 DEFAULT_CONFIG = {
     'simplify_objects': True,
     'tolerance': 0.2,
+    'flashforge_layout': True,
 }
 
 
@@ -173,6 +178,70 @@ def simplify_polygon(line, tolerance):
     return line[:start] + body + line[end:]
 
 
+# FlashForge layout (from GhostTypes/orca2flashforge)
+
+# The lines the stock FlashForge firmware and its HTTP API read the ETA, filament
+# use and layer count from. Orca writes them at the end of the file, and the
+# firmware only looks at the top, so the screen shows no ETA or filament use.
+METADATA_PREFIXES = (
+    '; filament used [mm]', '; filament used [cm3]', '; filament used [g]',
+    '; filament cost', '; total filament used [g]', '; total filament cost',
+    '; total layers count', '; estimated printing time (normal mode)',
+    '; estimated first layer printing time (normal mode)',
+)
+
+BLOCK_ENDS = {
+    '; HEADER_BLOCK_START': '; HEADER_BLOCK_END',
+    '; THUMBNAIL_BLOCK_START': '; THUMBNAIL_BLOCK_END',
+    '; CONFIG_BLOCK_START': '; CONFIG_BLOCK_END',
+    '; EXECUTABLE_BLOCK_START': '; EXECUTABLE_BLOCK_END',
+}
+
+
+def restructure(lines):
+    # Reorders the file the way FlashForge's own Orca build writes it: header,
+    # metadata, config, thumbnails, then the G-code. Metadata lines inside the
+    # executable block stay put, they belong to the end G-code. A file without
+    # a header block is not from Orca and is returned unchanged.
+    sections = {start: [] for start in BLOCK_ENDS}
+    metadata, rest = [], []
+    start = end = None
+    for line in lines:
+        s = line.strip()
+        if start is None:
+            if s in BLOCK_ENDS:
+                start, end = s, BLOCK_ENDS[s]
+                if start == '; EXECUTABLE_BLOCK_START':
+                    target = rest
+                else:
+                    target = sections[start]
+                    if target:  # a second thumbnail block
+                        target.append('')
+            elif s.startswith(METADATA_PREFIXES):
+                metadata.append(line)
+                continue
+            else:
+                rest.append(line)
+                continue
+        target.append(line)
+        if s == end:
+            start = end = None
+
+    header = sections['; HEADER_BLOCK_START']
+    if not header:
+        return lines
+    while rest and not rest[0].strip():
+        rest.pop(0)
+    while rest and not rest[-1].strip():
+        rest.pop()
+    out = []
+    for part in (header, metadata, sections['; CONFIG_BLOCK_START'],
+                 sections['; THUMBNAIL_BLOCK_START']):
+        if part:
+            out += part + ['']
+    return out + rest
+
+
 # Color info and MD5
 
 def _tool_index(line):
@@ -186,7 +255,7 @@ def _tool_index(line):
     return None
 
 
-def process_gcode(data, simplify=True, tolerance=0.2):
+def process_gcode(data, simplify=True, tolerance=0.2, flashforge_layout=True):
     """Return the processed G-code bytes for the given G-code bytes."""
     # surrogateescape keeps any non-UTF-8 bytes intact through the round trip
     lines = data.decode('utf-8', 'surrogateescape').splitlines()
@@ -196,6 +265,9 @@ def process_gcode(data, simplify=True, tolerance=0.2):
 
     # Drop an earlier zmod_color_data line so reprocessing a file is idempotent
     lines = [l for l in lines if not l.strip().casefold().startswith('; zmod_color_data =')]
+
+    if flashforge_layout:
+        lines = restructure(lines)
 
     tool_indexes = []
     highest_tool = -1
@@ -247,11 +319,11 @@ def process_gcode(data, simplify=True, tolerance=0.2):
     return md5_line + body
 
 
-def process_file(path, simplify=True, tolerance=0.2):
+def process_file(path, simplify=True, tolerance=0.2, flashforge_layout=True):
     with open(path, 'rb') as f:
         data = f.read()
     with open(path, 'wb') as f:
-        f.write(process_gcode(data, simplify, tolerance))
+        f.write(process_gcode(data, simplify, tolerance, flashforge_layout))
 
 
 if orca is not None:
@@ -279,7 +351,8 @@ if orca is not None:
                 return orca.ExecutionResult.failure(
                     orca.PluginResult.FatalError, 'Bad tolerance: %s' % config['tolerance'])
 
-            process_file(ctx.gcode_path, bool(config['simplify_objects']), tolerance)
+            process_file(ctx.gcode_path, bool(config['simplify_objects']), tolerance,
+                         bool(config['flashforge_layout']))
             return orca.ExecutionResult.success("zmod_color_data and MD5 added")
 
     @orca.plugin
@@ -299,12 +372,15 @@ if __name__ == '__main__':
     parser.add_argument('-no-simplify-objects', '--no-simplify-objects',
                         action='store_true', dest='no_simplify',
                         help='keep the full outline')
+    parser.add_argument('-no-flashforge-layout', '--no-flashforge-layout',
+                        action='store_true', dest='no_layout',
+                        help='leave the metadata and config at the end of the file')
     args = parser.parse_args()
 
     if args.tolerance < 0:
         sys.stderr.write('Bad tolerance: %s\n' % args.tolerance)
         sys.exit(1)
     if not args.file_path:
-        sys.stderr.write('Usage: zmod_preprocess.py [-simplify-objects=0.2] [-no-simplify-objects] <gcode_file>\n')
+        sys.stderr.write('Usage: zmod_preprocess.py [-simplify-objects=0.2] [-no-simplify-objects] [-no-flashforge-layout] <gcode_file>\n')
         sys.exit(1)
-    process_file(args.file_path, not args.no_simplify, args.tolerance)
+    process_file(args.file_path, not args.no_simplify, args.tolerance, not args.no_layout)

@@ -140,6 +140,71 @@ def simplify_polygon(line, tolerance):
     return line[:start] + body + line[end:]
 
 
+# FlashForge layout (from GhostTypes/orca2flashforge)
+
+# The lines the stock FlashForge firmware and its HTTP API read the ETA, filament
+# use and layer count from. Orca writes them at the end of the file, and the
+# firmware only looks at the top, so the screen shows no ETA or filament use.
+METADATA_PREFIXES = (
+    '; filament used [mm]', '; filament used [cm3]', '; filament used [g]',
+    '; filament cost', '; total filament used [g]', '; total filament cost',
+    '; total layers count', '; estimated printing time (normal mode)',
+    '; estimated first layer printing time (normal mode)',
+)
+
+BLOCK_ENDS = {
+    '; HEADER_BLOCK_START': '; HEADER_BLOCK_END',
+    '; THUMBNAIL_BLOCK_START': '; THUMBNAIL_BLOCK_END',
+    '; CONFIG_BLOCK_START': '; CONFIG_BLOCK_END',
+    '; EXECUTABLE_BLOCK_START': '; EXECUTABLE_BLOCK_END',
+}
+
+
+def restructure(lines):
+    # Reorders the file the way FlashForge's own Orca build writes it: header,
+    # metadata, config, thumbnails, then the G-code. Metadata lines inside the
+    # executable block stay put, they belong to the end G-code. A file without
+    # a header block is not from Orca and is returned unchanged. Lines keep
+    # their line endings.
+    sections = {start: [] for start in BLOCK_ENDS}
+    metadata, rest = [], []
+    start = end = None
+    for line in lines:
+        s = line.strip()
+        if start is None:
+            if s in BLOCK_ENDS:
+                start, end = s, BLOCK_ENDS[s]
+                if start == '; EXECUTABLE_BLOCK_START':
+                    target = rest
+                else:
+                    target = sections[start]
+                    if target:  # a second thumbnail block
+                        target.append('\n')
+            elif s.startswith(METADATA_PREFIXES):
+                metadata.append(line)
+                continue
+            else:
+                rest.append(line)
+                continue
+        target.append(line)
+        if s == end:
+            start = end = None
+
+    header = sections['; HEADER_BLOCK_START']
+    if not header:
+        return lines
+    while rest and not rest[0].strip():
+        rest.pop(0)
+    while rest and not rest[-1].strip():
+        rest.pop()
+    out = []
+    for part in (header, metadata, sections['; CONFIG_BLOCK_START'],
+                 sections['; THUMBNAIL_BLOCK_START']):
+        if part:
+            out += part + ['\n']
+    return out + rest
+
+
 # Arguments: the file path stays positional, the keys are optional. The slicer
 # appends the path last, so the keys always come before it.
 
@@ -151,6 +216,9 @@ parser.add_argument('-simplify-objects', '--simplify-objects', type=float,
 parser.add_argument('-no-simplify-objects', '--no-simplify-objects',
                     action='store_true', dest='no_simplify',
                     help='keep the full outline')
+parser.add_argument('-no-flashforge-layout', '--no-flashforge-layout',
+                    action='store_true', dest='no_layout',
+                    help='leave the metadata and config at the end of the file')
 args = parser.parse_args()
 
 if args.tolerance < 0:
@@ -171,6 +239,12 @@ with open(file_path, 'r', encoding='utf-8') as f:
 
 if content[0].strip().casefold().startswith('; md5'):
     content.pop(0)
+
+if not args.no_layout:
+    # Moved lines must not run into the next one
+    if not content[-1].endswith('\n'):
+        content[-1] += '\n'
+    content = restructure(content)
 
 result_colors = []
 highest_result_color = -1

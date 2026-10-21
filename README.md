@@ -43,6 +43,15 @@ The slicer writes the full first-layer outline of every object. On a plate with 
 
 Points are dropped by Douglas-Peucker, tolerance in millimetres: `-simplify-objects=0.5`. Default is `0.2`, which keeps the part recognisable in the web interface; `-simplify-objects=0` replaces the outline with its bounding rectangle. The bounding box is preserved exactly at any tolerance, so KAMP and LINE_PURGE are unaffected.
 
+## ETA and filament use on the FlashForge screen
+
+OrcaSlicer writes the estimated time, filament use, layer count and config at the end of the file, and the stock FlashForge screen and HTTP API only read the top, so they show no ETA. The file is reordered the way FlashForge's own Orca build writes it (based on [orca2flashforge](https://github.com/GhostTypes/orca2flashforge)): header, metadata, config, thumbnails, then the G-code. To turn it off:
+
+- ```"/home/user/zmod-preprocess.py" -no-flashforge-layout;```
+- Orca plugin: `{"flashforge_layout": false}`
+
+Currently only in the Python script and the Orca plugin.
+
 
 ## Использовались наработки
 - Igor Polunovskiy
