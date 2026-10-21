@@ -47,10 +47,10 @@ Points are dropped by Douglas-Peucker, tolerance in millimetres: `-simplify-obje
 
 OrcaSlicer writes the estimated time, filament use, layer count and config at the end of the file, and the stock FlashForge screen and HTTP API only read the top, so they show no ETA. The file is reordered the way FlashForge's own Orca build writes it (based on [orca2flashforge](https://github.com/GhostTypes/orca2flashforge)): header, metadata, config, thumbnails, then the G-code. To turn it off:
 
+- ```"/home/user/zmod_preprocess-linux-amd64" -no-flashforge-layout;```
 - ```"/home/user/zmod-preprocess.py" -no-flashforge-layout;```
+- ```"/home/user/zmod-preprocess.sh" -no-flashforge-layout;```
 - Orca plugin: `{"flashforge_layout": false}`
-
-Currently only in the Python script and the Orca plugin.
 
 
 ## Использовались наработки

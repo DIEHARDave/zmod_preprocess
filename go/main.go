@@ -23,8 +23,10 @@ func main() {
 	toleranceFlag := flag.Float64("simplify-objects", 0.2,
 		"outline tolerance in mm; 0 leaves the bounding rectangle")
 	noSimplify := flag.Bool("no-simplify-objects", false, "keep the full outline")
+	noLayout := flag.Bool("no-flashforge-layout", false,
+		"leave the metadata and config at the end of the file")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: addColorAndMD5 [-simplify-objects=tolerance_mm] [-no-simplify-objects] <file_path>")
+		fmt.Fprintln(os.Stderr, "Usage: addColorAndMD5 [-simplify-objects=tolerance_mm] [-no-simplify-objects] [-no-flashforge-layout] <file_path>")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -64,8 +66,13 @@ func main() {
 		lines = lines[1:]
 	}
 
+	if !*noLayout {
+		lines = flashforgeLayout(lines)
+	}
+
 	// Переменные для сбора данных
-	resultColors := make(map[int]bool)
+	// Индексы в порядке первого появления, как в Python-версии
+	var colorIndexes []int
 	highestResultColor := -1
 	var filamentColorLine, filamentTypeLine string
 	headerEndLine := -1
@@ -108,7 +115,9 @@ func main() {
 		    // Проверяем, что это действительно команда T с числом
 		    if len(toolCommand) > 1 && toolCommand[0] == 't' {
 		        if idx, err := strconv.Atoi(toolCommand[1:]); err == nil {
-		            resultColors[idx] = true
+		            if !slices.Contains(colorIndexes, idx) {
+		                colorIndexes = append(colorIndexes, idx)
+		            }
 		            if idx > highestResultColor {
 		                highestResultColor = idx
 		            }
@@ -134,11 +143,6 @@ func main() {
 		}
 	}
 
-	// Формируем список уникальных индексов цветов
-	var colorIndexes []int
-	for idx := range resultColors {
-		colorIndexes = append(colorIndexes, idx)
-	}
 	if len(colorIndexes) == 0 {
 		colorIndexes = []int{0}
 		highestResultColor = 0
@@ -181,10 +185,11 @@ func main() {
 		headerEndLine = 0
 	}
 
-	// Удаляем существующую строку, если найдена
+	// Удаляем существующую строку, если найдена. Удаление идёт до вставки, поэтому
+	// строка выше header_block_end сдвигает место вставки на одну вверх.
 	if foundExistingLine {
-		if removeExistingLine > headerEndLine {
-			removeExistingLine++
+		if removeExistingLine < headerEndLine {
+			headerEndLine--
 		}
 		lines = append(lines[:removeExistingLine], lines[removeExistingLine+1:]...)
 	}
@@ -206,6 +211,73 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Error writing file: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// Строки, из которых штатная прошивка FlashForge и её HTTP API берут время печати,
+// расход филамента и число слоёв. Orca пишет их в конец файла, а прошивка читает
+// только начало, поэтому экран не показывает ни времени, ни расхода.
+var metadataPrefixes = []string{
+	"; filament used [mm]", "; filament used [cm3]", "; filament used [g]",
+	"; filament cost", "; total filament used [g]", "; total filament cost",
+	"; total layers count", "; estimated printing time (normal mode)",
+	"; estimated first layer printing time (normal mode)",
+}
+
+// flashforgeLayout переставляет файл так, как его пишет сборка Orca от самой
+// FlashForge (по мотивам GhostTypes/orca2flashforge): заголовок, метаданные,
+// конфиг, миниатюры, затем G-код. Метаданные внутри исполняемого блока остаются
+// на месте — они относятся к конечному G-коду. Файл без блока заголовка не от
+// Orca и возвращается как есть.
+func flashforgeLayout(lines []string) []string {
+	var header, metadata, config, thumbs, rest []string
+	var target *[]string
+	end := ""
+	for _, line := range lines {
+		s := strings.TrimSpace(line)
+		if target == nil {
+			switch s {
+			case "; HEADER_BLOCK_START":
+				target, end = &header, "; HEADER_BLOCK_END"
+			case "; CONFIG_BLOCK_START":
+				target, end = &config, "; CONFIG_BLOCK_END"
+			case "; THUMBNAIL_BLOCK_START":
+				target, end = &thumbs, "; THUMBNAIL_BLOCK_END"
+				if len(thumbs) > 0 { // второй блок миниатюр
+					thumbs = append(thumbs, "")
+				}
+			case "; EXECUTABLE_BLOCK_START":
+				target, end = &rest, "; EXECUTABLE_BLOCK_END"
+			default:
+				if slices.ContainsFunc(metadataPrefixes, func(p string) bool { return strings.HasPrefix(s, p) }) {
+					metadata = append(metadata, line)
+				} else {
+					rest = append(rest, line)
+				}
+				continue
+			}
+		}
+		*target = append(*target, line)
+		if s == end {
+			target = nil
+		}
+	}
+
+	if len(header) == 0 {
+		return lines
+	}
+	for len(rest) > 0 && strings.TrimSpace(rest[0]) == "" {
+		rest = rest[1:]
+	}
+	for len(rest) > 0 && strings.TrimSpace(rest[len(rest)-1]) == "" {
+		rest = rest[:len(rest)-1]
+	}
+	var out []string
+	for _, part := range [][]string{header, metadata, config, thumbs} {
+		if len(part) > 0 {
+			out = append(append(out, part...), "")
+		}
+	}
+	return append(out, rest...)
 }
 
 type point struct{ x, y float64 }
