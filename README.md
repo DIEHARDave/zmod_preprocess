@@ -1,4 +1,17 @@
 # Preprocessing files in the slicer
+
+## OrcaSlicer plugin (OrcaSlicer newer than 2.4.2)
+OrcaSlicer builds with the Python plugin system can run the preprocessing as a plugin, with no external executable or Python install.
+
+1. Download [orca_plugin/zmod_preprocess.py](orca_plugin/zmod_preprocess.py).
+2. In Orca open **Plugins** from the main menu → **Browse plugins** ▾ → **Install local plugin**, and pick the file.
+3. In `Process Profile` -> `Others` set **Slicing Pipeline Plugin** to `Zmod Preprocess`, and remove any zmod_preprocess entry from `Post Processing Scripts` so it doesn't run twice.
+
+Object outline simplification is set in the plugin's **Config** tab: `{"simplify_objects": true, "tolerance": 0.2}` — `"simplify_objects": false` is the same as `-no-simplify-objects`, `"tolerance"` the same as `-simplify-objects=<mm>`.
+
+The same file also works as a classic post-processing script, with the same keys: `"C:\python_folder\python.exe" "C:\Scripts\zmod_preprocess.py" -simplify-objects=0.2;`
+
+## Post-processing script
 1. Select and download the file for your architecture and operating system:
 - [zmod_preprocess-windows-amd64.exe](https://github.com/ghzserg/zmod_preprocess/releases/latest/download/zmod_preprocess-windows-amd64.exe) - Windows
 - [zmod_preprocess-linux-amd64](https://github.com/ghzserg/zmod_preprocess/releases/latest/download/zmod_preprocess-linux-amd64) - Linux. Don't forget to chmod +x zmod_preprocess-linux-amd64
