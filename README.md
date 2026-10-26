@@ -52,6 +52,19 @@ OrcaSlicer writes the estimated time, filament use, layer count and config at th
 - ```"/home/user/zmod-preprocess.sh" -no-flashforge-layout;```
 - Orca plugin: `{"flashforge_layout": false}`
 
+## Cancelling a fallen prime tower
+
+Orca prints the prime tower outside any object, so when it falls over it cannot be cancelled like a part. With this option it becomes the object `PRIME_TOWER`, cancellable from Mainsail, Fluidd or the screen like any other. It is off by default:
+
+- ```"/home/user/zmod_preprocess-linux-amd64" -exclude-prime-tower;```
+- ```"/home/user/zmod-preprocess.py" -exclude-prime-tower;```
+- ```"/home/user/zmod-preprocess.sh" -exclude-prime-tower;```
+- Orca plugin: `{"exclude_prime_tower": true}`
+
+Only the moves onto the tower are wrapped. The tool change, macros, travel and retraction around it stay outside, because Klipper drops every move made while a cancelled object is current, the moves of a macro included. A cancelled tower therefore still changes tools. Its outline is taken from the extrusions on the tower, brim included.
+
+Once the tower is cancelled, the new tool is no longer primed on it. Klipper restores the retraction difference on the first move after the skipped tower, so expect a short string or a small blob where each new color starts.
+
 
 ## Использовались наработки
 - Igor Polunovskiy
@@ -89,5 +102,18 @@ OrcaSlicer writes the estimated time, filament use, layer count and config at th
 Слайсер пишет контур первого слоя целиком для каждого объекта. На плите из множества мелких деталей набираются тысячи точек, и их разбор подвешивает Klipper на принтере — цикл событий встаёт, плата отдаёт `Timer too close`.
 
 Точки отбрасываются методом Дугласа-Пекера, допуск задаётся в миллиметрах: `-simplify-objects=0.5`. По умолчанию `0.2` — деталь в вебморде остаётся узнаваемой; `-simplify-objects=0` заменяет контур габаритным прямоугольником. Габарит сохраняется точно при любом допуске, так что KAMP и LINE_PURGE не затрагиваются.
+
+## Отмена упавшей черновой башни
+
+Orca печатает черновую башню вне всякого объекта, поэтому, когда она падает, её нельзя отменить как деталь. С этим ключом она становится объектом `PRIME_TOWER` и отменяется из Mainsail, Fluidd или с экрана, как любой другой. По умолчанию выключено:
+
+- ```"/home/user/zmod_preprocess-linux-amd64" -exclude-prime-tower;```
+- ```"/home/user/zmod-preprocess.py" -exclude-prime-tower;```
+- ```"/home/user/zmod-preprocess.sh" -exclude-prime-tower;```
+- Плагин Orca: `{"exclude_prime_tower": true}`
+
+Оборачиваются только движения на башню. Смена инструмента, макросы, переезды и ретракты вокруг неё остаются снаружи: Klipper выбрасывает любое движение, пока текущий объект отменён, в том числе движения макросов. Поэтому и при отменённой башне инструменты меняются. Контур башни берётся по выдавливаниям на неё, вместе с каймой.
+
+После отмены башни новый инструмент на ней больше не прочищается. Klipper восстанавливает разницу ретракта на первом движении после пропущенной башни, поэтому там, где начинается каждый новый цвет, возможна короткая нить или небольшая капля.
 
 

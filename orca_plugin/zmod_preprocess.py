@@ -4,9 +4,9 @@
 #
 # [tool.orcaslicer.plugin]
 # name = "Zmod Preprocess"
-# description = "Prepares G-code exported from OrcaSlicer for Zmod: thins out EXCLUDE_OBJECT_DEFINE outlines, moves the ETA/filament metadata and config to the top for the FlashForge screen, adds the zmod_color_data line and the MD5 header. Replaces the zmod_preprocess post-processing script."
+# description = "Prepares G-code exported from OrcaSlicer for Zmod: thins out EXCLUDE_OBJECT_DEFINE outlines, moves the ETA/filament metadata and config to the top for the FlashForge screen, optionally makes the prime tower a cancellable object, adds the zmod_color_data line and the MD5 header. Replaces the zmod_preprocess post-processing script."
 # author = "ghzserg, Namida Verasche aka ninjamida"
-# version = "1.0.0"
+# version = "1.1.0"
 # ///
 # (C) Namida Verasche aka ninjamida
 # (C) ghzserg https://zmod.link
@@ -26,10 +26,12 @@
 #   "simplify_objects": true   - false is -no-simplify-objects
 #   "tolerance": 0.2           - -simplify-objects=<mm>; 0 leaves the bounding rectangle
 #   "flashforge_layout": true  - false is -no-flashforge-layout
+#   "exclude_prime_tower": false - true is -exclude-prime-tower
 #
 # The file still works as a classic post-processing script too:
 #   python zmod_preprocess.py [-simplify-objects=0.2] [-no-simplify-objects]
-#                             [-no-flashforge-layout] <file.gcode>
+#                             [-no-flashforge-layout] [-exclude-prime-tower]
+#                             <file.gcode>
 
 import argparse
 import hashlib
@@ -46,6 +48,7 @@ DEFAULT_CONFIG = {
     'simplify_objects': True,
     'tolerance': 0.2,
     'flashforge_layout': True,
+    'exclude_prime_tower': False,
 }
 
 
@@ -242,6 +245,255 @@ def restructure(lines):
     return out + rest
 
 
+# Prime tower as a cancellable object
+
+TOWER_NAME = 'PRIME_TOWER'
+
+# Commands that never move the head by themselves. Everything else - the tool
+# change, a macro - is kept out of the cancelled region: Klipper drops every move
+# made while a cancelled object is current, the moves of a macro included.
+TOWER_SAFE = {
+    'G0', 'G1', 'G2', 'G3', 'G4', 'G17', 'G18', 'G19', 'G90', 'G91', 'G92',
+    'M73', 'M82', 'M83', 'M106', 'M107', 'M204', 'M220', 'M221',
+    'SET_VELOCITY_LIMIT',
+}
+
+# How far outside the printed tower a move may end and still count as a move
+# onto it: Orca parks the nozzle just off the edge before a wipe.
+TOWER_MARGIN = 2.0
+
+
+def _tower_marker(s, cmd):
+    # 'open' when the line starts tower G-code, 'close' when it starts anything
+    # else, None when it changes nothing.
+    if s.startswith(';TYPE:'):
+        return 'open' if s[6:] in ('Prime tower', 'Wipe tower') else 'close'
+    if s in ('; CP TOOLCHANGE START', '; WIPE_TOWER_START', '; WIPE_TOWER_BRIM_START'):
+        return 'open'
+    if s.startswith(('; printing object', ';LAYER_CHANGE', '; EXECUTABLE_BLOCK_END')):
+        return 'close'
+    if cmd in ('EXCLUDE_OBJECT_START', 'EXCLUDE_OBJECT_END'):
+        return 'close'
+    return None
+
+
+def _object_name(code):
+    # 'EXCLUDE_OBJECT_START NAME=part_1' -> 'part_1'
+    for word in code.split()[1:]:
+        if word.upper().startswith('NAME='):
+            return word[5:]
+    return None
+
+
+def _tower_scan(lines):
+    # Walks the G-code once, yielding for every line its stripped text, command,
+    # whether it lies in tower G-code, the move's end point (None for a line
+    # that does not move in XY) and whether it is an extrusion on the tower
+    # itself, which is what the tower's outline is taken from.
+    x = y = e = 0.0
+    abs_coord = abs_extrude = True  # G90/G91 and M82/M83, kept apart as Klipper does
+    tower = in_change = False
+    for line in lines:
+        s = line.strip()
+        code = s.split(';', 1)[0].strip()
+        words = code.split()
+        cmd = words[0].upper() if words else None
+        marker = _tower_marker(s, cmd)
+        if marker == 'open':
+            tower = True
+            if s in ('; CP TOOLCHANGE START', '; WIPE_TOWER_START'):
+                in_change = True
+        elif marker == 'close':
+            tower = in_change = False
+        elif s == '; CP TOOLCHANGE WIPE':
+            in_change = False
+
+        params = {}
+        if cmd in ('G0', 'G1', 'G2', 'G3', 'G92'):
+            for word in words[1:]:
+                try:
+                    params[word[0].upper()] = float(word[1:])
+                except (ValueError, IndexError):
+                    pass
+        point = None
+        extruded = False
+        if cmd == 'G90':
+            abs_coord = True
+        elif cmd == 'G91':
+            abs_coord = False
+        elif cmd == 'M82':
+            abs_extrude = True
+        elif cmd == 'M83':
+            abs_extrude = False
+        elif cmd == 'G92':
+            x = params.get('X', x)
+            y = params.get('Y', y)
+            e = params.get('E', e)
+        elif cmd in ('G0', 'G1', 'G2', 'G3'):
+            if 'X' in params or 'Y' in params:
+                if abs_coord:
+                    x = params.get('X', x)
+                    y = params.get('Y', y)
+                else:
+                    x += params.get('X', 0.0)
+                    y += params.get('Y', 0.0)
+                point = (x, y)
+            if 'E' in params:
+                abs_e = abs_coord and abs_extrude
+                delta = params['E'] - e if abs_e else params['E']
+                e += delta
+                extruded = delta > 0
+        on_tower = tower and not in_change and extruded and point is not None
+        yield s, code, cmd, tower, point, on_tower
+
+
+def exclude_prime_tower(lines):
+    """Wraps the prime tower in EXCLUDE_OBJECT_START/END so it can be cancelled.
+
+    Orca prints the tower outside any object, so Klipper cannot skip it when it
+    falls over. Only the moves onto the tower are wrapped: the tool change in
+    the middle of it, and the travel and retraction around it, stay outside, so
+    a cancelled tower still changes tools. The model block Orca leaves open over
+    the tower is closed before it, so cancelling the model does not skip a tool
+    change either. Lines keep their line endings.
+    """
+    if any('NAME=' + TOWER_NAME in line.upper() for line in lines):
+        return lines  # processed before
+
+    scan = list(_tower_scan(lines))
+    x0 = y0 = math.inf
+    x1 = y1 = -math.inf
+    last_define = None
+    for i, (s, code, cmd, tower, point, on_tower) in enumerate(scan):
+        if cmd == 'EXCLUDE_OBJECT_DEFINE':
+            last_define = i
+        if on_tower:
+            x0, y0 = min(x0, point[0]), min(y0, point[1])
+            x1, y1 = max(x1, point[0]), max(y1, point[1])
+    if x0 > x1:
+        return lines  # no tower
+
+    def on_tower_area(point):
+        return (x0 - TOWER_MARGIN <= point[0] <= x1 + TOWER_MARGIN
+                and y0 - TOWER_MARGIN <= point[1] <= y1 + TOWER_MARGIN)
+
+    # After a layer change Orca travels onto the tower before its first marker.
+    # Walking back from where the tower G-code starts, the moves that end on the
+    # tower belong to it too; the first one that ends elsewhere, an unsafe
+    # command or the start of other G-code ends the walk.
+    tower = [t for (_, _, _, t, _, _) in scan]
+    for i in range(1, len(scan)):
+        if not tower[i] or tower[i - 1]:
+            continue
+        start = None
+        for j in range(i - 1, -1, -1):
+            s, code, cmd, _, point, _ = scan[j]
+            if _tower_marker(s, cmd) is not None or (cmd is not None and cmd not in TOWER_SAFE):
+                break
+            if point is not None:
+                if not on_tower_area(point):
+                    break
+                start = j
+        if start is not None:
+            tower[start:i] = [True] * (i - start)
+
+    # Leaving it, Orca may write "; printing object" and the model's late
+    # EXCLUDE_OBJECT_END and next START before the retraction, wipe and lift
+    # that still end on the tower. Those moves join the tower, and the model
+    # lines wait until the head has left it.
+    deferred = set()
+    for i in range(1, len(scan)):
+        if tower[i] or not tower[i - 1]:
+            continue
+        end = None
+        held = []
+        for j in range(i, len(scan)):
+            s, code, cmd, _, point, _ = scan[j]
+            if cmd in ('EXCLUDE_OBJECT_START', 'EXCLUDE_OBJECT_END'):
+                held.append(j)
+                continue
+            if s.startswith('; printing object'):
+                continue
+            if _tower_marker(s, cmd) is not None or (cmd is not None and cmd not in TOWER_SAFE):
+                break
+            if point is not None:
+                if not on_tower_area(point):
+                    break
+                end = j
+        if end is not None:
+            tower[i:end + 1] = [True] * (end + 1 - i)
+            deferred.update(j for j in held if j < end)
+
+    first_tower = tower.index(True)
+    first = lines[0]
+    nl = first[len(first.rstrip('\r\n')):]  # empty when the lines carry no endings
+    define_at = first_tower if last_define is None else last_define + 1
+    define = ('EXCLUDE_OBJECT_DEFINE NAME=%s CENTER=%.3f,%.3f '
+              'POLYGON=[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]]'
+              % (TOWER_NAME, (x0 + x1) / 2, (y0 + y1) / 2,
+                 x0, y0, x1, y0, x1, y1, x0, y1))
+
+    out = []
+    excluding = False
+    was_tower = False
+    open_model = None  # the model block Orca has not closed yet
+    ended_model = None  # a model block closed here, whose own END is dropped
+    waiting = []  # model lines held back until the head leaves the tower
+
+    def model_line(line, code, cmd):
+        nonlocal open_model, ended_model
+        if cmd == 'EXCLUDE_OBJECT_START':
+            open_model = _object_name(code)
+            ended_model = None
+        elif cmd == 'EXCLUDE_OBJECT_END':
+            name = _object_name(code)
+            if (open_model is None and ended_model is not None
+                    and (name is None or name.upper() == ended_model.upper())):
+                ended_model = None
+                return  # already closed before the tower
+            open_model = None
+        out.append(line)
+
+    for i, (s, code, cmd, _, point, _) in enumerate(scan):
+        line = lines[i]
+        in_tower = tower[i]
+        if i == define_at:
+            out.append(define + nl)
+        if i in deferred:
+            waiting.append((line, code, cmd))
+            continue
+
+        if in_tower and cmd is not None:
+            if cmd not in TOWER_SAFE:
+                exclude = False
+            elif point is not None:
+                exclude = on_tower_area(point)
+            else:
+                exclude = excluding  # a Z, E or feed rate change stays where it is
+        else:
+            exclude = excluding and in_tower
+
+        if excluding and not exclude:
+            out.append('EXCLUDE_OBJECT_END NAME=%s%s' % (TOWER_NAME, nl))
+            excluding = False
+        if waiting and not in_tower:
+            for held in waiting:
+                model_line(*held)
+            waiting = []
+        if in_tower and not was_tower and open_model is not None:
+            out.append('EXCLUDE_OBJECT_END NAME=%s%s' % (open_model, nl))
+            ended_model, open_model = open_model, None
+        if exclude and not excluding:
+            out.append('EXCLUDE_OBJECT_START NAME=%s%s' % (TOWER_NAME, nl))
+            excluding = True
+        was_tower = in_tower
+        model_line(line, code, cmd)
+
+    if excluding:
+        out.append('EXCLUDE_OBJECT_END NAME=%s%s' % (TOWER_NAME, nl))
+    return out
+
+
 # Color info and MD5
 
 def _tool_index(line):
@@ -255,7 +507,8 @@ def _tool_index(line):
     return None
 
 
-def process_gcode(data, simplify=True, tolerance=0.2, flashforge_layout=True):
+def process_gcode(data, simplify=True, tolerance=0.2, flashforge_layout=True,
+                  prime_tower=False):
     """Return the processed G-code bytes for the given G-code bytes."""
     # surrogateescape keeps any non-UTF-8 bytes intact through the round trip
     lines = data.decode('utf-8', 'surrogateescape').splitlines()
@@ -268,6 +521,9 @@ def process_gcode(data, simplify=True, tolerance=0.2, flashforge_layout=True):
 
     if flashforge_layout:
         lines = restructure(lines)
+
+    if prime_tower:
+        lines = exclude_prime_tower(lines)
 
     tool_indexes = []
     highest_tool = -1
@@ -319,11 +575,12 @@ def process_gcode(data, simplify=True, tolerance=0.2, flashforge_layout=True):
     return md5_line + body
 
 
-def process_file(path, simplify=True, tolerance=0.2, flashforge_layout=True):
+def process_file(path, simplify=True, tolerance=0.2, flashforge_layout=True,
+                 prime_tower=False):
     with open(path, 'rb') as f:
         data = f.read()
     with open(path, 'wb') as f:
-        f.write(process_gcode(data, simplify, tolerance, flashforge_layout))
+        f.write(process_gcode(data, simplify, tolerance, flashforge_layout, prime_tower))
 
 
 if orca is not None:
@@ -352,7 +609,8 @@ if orca is not None:
                     orca.PluginResult.FatalError, 'Bad tolerance: %s' % config['tolerance'])
 
             process_file(ctx.gcode_path, bool(config['simplify_objects']), tolerance,
-                         bool(config['flashforge_layout']))
+                         bool(config['flashforge_layout']),
+                         bool(config['exclude_prime_tower']))
             return orca.ExecutionResult.success("zmod_color_data and MD5 added")
 
     @orca.plugin
@@ -375,12 +633,16 @@ if __name__ == '__main__':
     parser.add_argument('-no-flashforge-layout', '--no-flashforge-layout',
                         action='store_true', dest='no_layout',
                         help='leave the metadata and config at the end of the file')
+    parser.add_argument('-exclude-prime-tower', '--exclude-prime-tower',
+                        action='store_true', dest='prime_tower',
+                        help='make the prime tower an object that can be cancelled')
     args = parser.parse_args()
 
     if args.tolerance < 0:
         sys.stderr.write('Bad tolerance: %s\n' % args.tolerance)
         sys.exit(1)
     if not args.file_path:
-        sys.stderr.write('Usage: zmod_preprocess.py [-simplify-objects=0.2] [-no-simplify-objects] [-no-flashforge-layout] <gcode_file>\n')
+        sys.stderr.write('Usage: zmod_preprocess.py [-simplify-objects=0.2] [-no-simplify-objects] [-no-flashforge-layout] [-exclude-prime-tower] <gcode_file>\n')
         sys.exit(1)
-    process_file(args.file_path, not args.no_simplify, args.tolerance, not args.no_layout)
+    process_file(args.file_path, not args.no_simplify, args.tolerance, not args.no_layout,
+                 args.prime_tower)

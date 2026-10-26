@@ -25,8 +25,10 @@ func main() {
 	noSimplify := flag.Bool("no-simplify-objects", false, "keep the full outline")
 	noLayout := flag.Bool("no-flashforge-layout", false,
 		"leave the metadata and config at the end of the file")
+	primeTower := flag.Bool("exclude-prime-tower", false,
+		"make the prime tower an object that can be cancelled")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "Usage: addColorAndMD5 [-simplify-objects=tolerance_mm] [-no-simplify-objects] [-no-flashforge-layout] <file_path>")
+		fmt.Fprintln(os.Stderr, "Usage: addColorAndMD5 [-simplify-objects=tolerance_mm] [-no-simplify-objects] [-no-flashforge-layout] [-exclude-prime-tower] <file_path>")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -68,6 +70,10 @@ func main() {
 
 	if !*noLayout {
 		lines = flashforgeLayout(lines)
+	}
+
+	if *primeTower {
+		lines = excludePrimeTower(lines)
 	}
 
 	// Переменные для сбора данных
@@ -281,6 +287,357 @@ func flashforgeLayout(lines []string) []string {
 }
 
 type point struct{ x, y float64 }
+
+// Праймтауэр как отменяемый объект
+
+const towerName = "PRIME_TOWER"
+
+// Команды, которые сами голову не двигают. Всё остальное — смена инструмента,
+// макрос — остаётся вне отменяемого участка: Klipper выбрасывает любое движение,
+// пока текущий объект отменён, в том числе движения макросов.
+var towerSafe = map[string]bool{
+	"G0": true, "G1": true, "G2": true, "G3": true, "G4": true, "G17": true,
+	"G18": true, "G19": true, "G90": true, "G91": true, "G92": true,
+	"M73": true, "M82": true, "M83": true, "M106": true, "M107": true,
+	"M204": true, "M220": true, "M221": true, "SET_VELOCITY_LIMIT": true,
+}
+
+// Насколько за напечатанной башней может закончиться движение, чтобы всё ещё
+// считаться движением на неё: перед вытиранием Orca ставит сопло у самого края.
+const towerMargin = 2.0
+
+// towerMarker возвращает "open", если строка начинает G-код башни, "close",
+// если начинает что-то другое, и "" — если ничего не меняет.
+func towerMarker(s, cmd string) string {
+	if rest, ok := strings.CutPrefix(s, ";TYPE:"); ok {
+		if rest == "Prime tower" || rest == "Wipe tower" {
+			return "open"
+		}
+		return "close"
+	}
+	switch s {
+	case "; CP TOOLCHANGE START", "; WIPE_TOWER_START", "; WIPE_TOWER_BRIM_START":
+		return "open"
+	}
+	for _, p := range []string{"; printing object", ";LAYER_CHANGE", "; EXECUTABLE_BLOCK_END"} {
+		if strings.HasPrefix(s, p) {
+			return "close"
+		}
+	}
+	if cmd == "EXCLUDE_OBJECT_START" || cmd == "EXCLUDE_OBJECT_END" {
+		return "close"
+	}
+	return ""
+}
+
+// objectName: "EXCLUDE_OBJECT_START NAME=part_1" -> "part_1"
+func objectName(code string) (string, bool) {
+	words := strings.Fields(code)
+	for _, w := range words[min(1, len(words)):] {
+		if strings.HasPrefix(strings.ToUpper(w), "NAME=") {
+			return w[5:], true
+		}
+	}
+	return "", false
+}
+
+// towerLine — то, что towerScan узнаёт о строке: текст без пробелов по краям,
+// команда, лежит ли строка в G-коде башни, куда приходит движение (hasPoint
+// false, если оно не двигает по XY) и выдавливает ли оно на саму башню — по
+// таким движениям берётся её контур.
+type towerLine struct {
+	s, code, cmd string
+	tower        bool
+	pt           point
+	hasPoint     bool
+	onTower      bool
+}
+
+func towerScan(lines []string) []towerLine {
+	var x, y, e float64
+	absCoord, absExtrude := true, true // G90/G91 и M82/M83 раздельно, как в Klipper
+	tower, inChange := false, false
+	scan := make([]towerLine, len(lines))
+	for i, line := range lines {
+		s := strings.TrimSpace(line)
+		code, _, _ := strings.Cut(s, ";")
+		code = strings.TrimSpace(code)
+		words := strings.Fields(code)
+		cmd := ""
+		if len(words) > 0 {
+			cmd = strings.ToUpper(words[0])
+		}
+		switch towerMarker(s, cmd) {
+		case "open":
+			tower = true
+			if s == "; CP TOOLCHANGE START" || s == "; WIPE_TOWER_START" {
+				inChange = true
+			}
+		case "close":
+			tower, inChange = false, false
+		default:
+			if s == "; CP TOOLCHANGE WIPE" {
+				inChange = false
+			}
+		}
+
+		params := map[string]float64{}
+		switch cmd {
+		case "G0", "G1", "G2", "G3", "G92":
+			for _, w := range words[1:] {
+				if v, err := strconv.ParseFloat(w[1:], 64); err == nil {
+					params[strings.ToUpper(w[:1])] = v
+				}
+			}
+		}
+		l := towerLine{s: s, code: code, cmd: cmd, tower: tower}
+		extruded := false
+		switch cmd {
+		case "G90":
+			absCoord = true
+		case "G91":
+			absCoord = false
+		case "M82":
+			absExtrude = true
+		case "M83":
+			absExtrude = false
+		case "G92":
+			if v, ok := params["X"]; ok {
+				x = v
+			}
+			if v, ok := params["Y"]; ok {
+				y = v
+			}
+			if v, ok := params["E"]; ok {
+				e = v
+			}
+		case "G0", "G1", "G2", "G3":
+			px, hasX := params["X"]
+			py, hasY := params["Y"]
+			if hasX || hasY {
+				if absCoord {
+					if hasX {
+						x = px
+					}
+					if hasY {
+						y = py
+					}
+				} else {
+					x += px
+					y += py
+				}
+				l.pt, l.hasPoint = point{x, y}, true
+			}
+			if v, ok := params["E"]; ok {
+				delta := v
+				if absCoord && absExtrude {
+					delta = v - e
+				}
+				e += delta
+				extruded = delta > 0
+			}
+		}
+		l.onTower = tower && !inChange && extruded && l.hasPoint
+		scan[i] = l
+	}
+	return scan
+}
+
+// excludePrimeTower оборачивает праймтауэр в EXCLUDE_OBJECT_START/END, чтобы его
+// можно было отменить. Orca печатает башню вне всякого объекта, и Klipper не
+// может пропустить её, когда она упала. Оборачиваются только движения на башню:
+// смена инструмента посреди неё, а также переезды и ретракты вокруг остаются
+// снаружи, так что и при отменённой башне инструменты меняются. Блок модели,
+// который Orca оставляет открытым поверх башни, закрывается перед ней, поэтому
+// отмена модели тоже не пропускает смену инструмента.
+func excludePrimeTower(lines []string) []string {
+	for _, line := range lines {
+		if strings.Contains(strings.ToUpper(line), "NAME="+towerName) {
+			return lines // уже обработан
+		}
+	}
+
+	scan := towerScan(lines)
+	x0, y0 := math.Inf(1), math.Inf(1)
+	x1, y1 := math.Inf(-1), math.Inf(-1)
+	lastDefine := -1
+	for i, l := range scan {
+		if l.cmd == "EXCLUDE_OBJECT_DEFINE" {
+			lastDefine = i
+		}
+		if l.onTower {
+			x0, y0 = math.Min(x0, l.pt.x), math.Min(y0, l.pt.y)
+			x1, y1 = math.Max(x1, l.pt.x), math.Max(y1, l.pt.y)
+		}
+	}
+	if x0 > x1 {
+		return lines // башни нет
+	}
+
+	onTowerArea := func(p point) bool {
+		return x0-towerMargin <= p.x && p.x <= x1+towerMargin &&
+			y0-towerMargin <= p.y && p.y <= y1+towerMargin
+	}
+	unsafe := func(l towerLine) bool {
+		return l.cmd != "" && !towerSafe[l.cmd]
+	}
+
+	// После смены слоя Orca переезжает на башню ещё до её первой метки. Идём
+	// назад от начала G-кода башни: движения, которые кончаются на башне, тоже
+	// её; первое, что кончается в другом месте, небезопасная команда или начало
+	// другого G-кода останавливают проход.
+	tower := make([]bool, len(scan))
+	for i, l := range scan {
+		tower[i] = l.tower
+	}
+	for i := 1; i < len(scan); i++ {
+		if !tower[i] || tower[i-1] {
+			continue
+		}
+		start := -1
+		for j := i - 1; j >= 0; j-- {
+			l := scan[j]
+			if towerMarker(l.s, l.cmd) != "" || unsafe(l) {
+				break
+			}
+			if l.hasPoint {
+				if !onTowerArea(l.pt) {
+					break
+				}
+				start = j
+			}
+		}
+		if start >= 0 {
+			for k := start; k < i; k++ {
+				tower[k] = true
+			}
+		}
+	}
+
+	// Уходя с башни, Orca может написать "; printing object", запоздалый
+	// EXCLUDE_OBJECT_END модели и следующий START раньше ретракта, вытирания и
+	// подъёма, которые ещё кончаются на башне. Эти движения тоже её, а строки
+	// модели ждут, пока голова с неё уйдёт.
+	deferred := map[int]bool{}
+	for i := 1; i < len(scan); i++ {
+		if tower[i] || !tower[i-1] {
+			continue
+		}
+		end := -1
+		var held []int
+		for j := i; j < len(scan); j++ {
+			l := scan[j]
+			if l.cmd == "EXCLUDE_OBJECT_START" || l.cmd == "EXCLUDE_OBJECT_END" {
+				held = append(held, j)
+				continue
+			}
+			if strings.HasPrefix(l.s, "; printing object") {
+				continue
+			}
+			if towerMarker(l.s, l.cmd) != "" || unsafe(l) {
+				break
+			}
+			if l.hasPoint {
+				if !onTowerArea(l.pt) {
+					break
+				}
+				end = j
+			}
+		}
+		if end >= 0 {
+			for k := i; k <= end; k++ {
+				tower[k] = true
+			}
+			for _, j := range held {
+				if j < end {
+					deferred[j] = true
+				}
+			}
+		}
+	}
+
+	defineAt := slices.Index(tower, true)
+	if lastDefine >= 0 {
+		defineAt = lastDefine + 1
+	}
+	define := fmt.Sprintf("EXCLUDE_OBJECT_DEFINE NAME=%s CENTER=%.3f,%.3f "+
+		"POLYGON=[[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f],[%.3f,%.3f]]",
+		towerName, (x0+x1)/2, (y0+y1)/2, x0, y0, x1, y0, x1, y1, x0, y1)
+
+	var out []string
+	excluding, wasTower := false, false
+	// Блок модели, который Orca ещё не закрыла, и закрытый здесь, чей
+	// собственный END выбрасывается
+	openModel, endedModel := "", ""
+	hasOpen, hasEnded := false, false
+	var waiting []int // строки модели, ждущие, пока голова уйдёт с башни
+
+	modelLine := func(i int) {
+		l := scan[i]
+		switch l.cmd {
+		case "EXCLUDE_OBJECT_START":
+			openModel, hasOpen = objectName(l.code)
+			hasEnded = false
+		case "EXCLUDE_OBJECT_END":
+			name, named := objectName(l.code)
+			if !hasOpen && hasEnded && (!named || strings.EqualFold(name, endedModel)) {
+				hasEnded = false
+				return // уже закрыт перед башней
+			}
+			hasOpen = false
+		}
+		out = append(out, lines[i])
+	}
+
+	for i, l := range scan {
+		inTower := tower[i]
+		if i == defineAt {
+			out = append(out, define)
+		}
+		if deferred[i] {
+			waiting = append(waiting, i)
+			continue
+		}
+
+		exclude := excluding && inTower
+		if inTower && l.cmd != "" {
+			switch {
+			case !towerSafe[l.cmd]:
+				exclude = false
+			case l.hasPoint:
+				exclude = onTowerArea(l.pt)
+			default:
+				exclude = excluding // смена Z, E или скорости остаётся, где была
+			}
+		}
+
+		if excluding && !exclude {
+			out = append(out, "EXCLUDE_OBJECT_END NAME="+towerName)
+			excluding = false
+		}
+		if len(waiting) > 0 && !inTower {
+			for _, j := range waiting {
+				modelLine(j)
+			}
+			waiting = nil
+		}
+		if inTower && !wasTower && hasOpen {
+			out = append(out, "EXCLUDE_OBJECT_END NAME="+openModel)
+			endedModel, hasEnded, hasOpen = openModel, true, false
+		}
+		if exclude && !excluding {
+			out = append(out, "EXCLUDE_OBJECT_START NAME="+towerName)
+			excluding = true
+		}
+		wasTower = inTower
+		modelLine(i)
+	}
+
+	if excluding {
+		out = append(out, "EXCLUDE_OBJECT_END NAME="+towerName)
+	}
+	return out
+}
 
 // simplifyPolygon прореживает контур детали в EXCLUDE_OBJECT_DEFINE. Слайсер пишет
 // контур первого слоя целиком, и на плите из полусотни мелких деталей набирается
