@@ -6,7 +6,7 @@
 # name = "Zmod Preprocess"
 # description = "Prepares G-code exported from OrcaSlicer for Zmod: thins out EXCLUDE_OBJECT_DEFINE outlines, moves the ETA/filament metadata and config to the top for the FlashForge screen, optionally makes the prime tower a cancellable object, adds the zmod_color_data line and the MD5 header. Replaces the zmod_preprocess post-processing script."
 # author = "ghzserg, Namida Verasche aka ninjamida"
-# version = "1.1.0"
+# version = "1.2.0"
 # ///
 # (C) Namida Verasche aka ninjamida
 # (C) ghzserg https://zmod.link
@@ -27,6 +27,18 @@
 #   "tolerance": 0.2           - -simplify-objects=<mm>; 0 leaves the bounding rectangle
 #   "flashforge_layout": true  - false is -no-flashforge-layout
 #   "exclude_prime_tower": false - true is -exclude-prime-tower
+#   "review": "off"            - "on" shows the print window at export: the
+#                                IFS slot (Creator 5: head) for each tool,
+#                                bed mesh, timelapse, Auto PA (Creator 5).
+#                                Print sends and starts the file itself and
+#                                stops OrcaSlicer's own upload; Save only
+#                                writes the file as before
+#   "printer_url": ""          - "http://<printer-ip>"; empty takes the
+#                                printer preset's host
+#   "timeout": 3               - seconds for each printer request
+#
+# The window needs an OrcaSlicer with plugin windows (orca.host.ui) and asks
+# once for network access to the printer.
 #
 # The file still works as a classic post-processing script too:
 #   python zmod_preprocess.py [-simplify-objects=0.2] [-no-simplify-objects]
@@ -37,6 +49,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import sys
 
 try:
@@ -49,6 +62,9 @@ DEFAULT_CONFIG = {
     'tolerance': 0.2,
     'flashforge_layout': True,
     'exclude_prime_tower': False,
+    'review': 'off',
+    'printer_url': '',
+    'timeout': 3,
 }
 
 
@@ -583,6 +599,651 @@ def process_file(path, simplify=True, tolerance=0.2, flashforge_layout=True,
         f.write(process_gcode(data, simplify, tolerance, flashforge_layout, prime_tower))
 
 
+# Print window (OrcaSlicer only)
+#
+# Zmod picks the slot of each tool, the bed mesh and the Creator 5's Auto PA
+# when the print starts, in PRINT_ZCOLOR, before the first line of the file
+# runs, so nothing in the file can set them. With "review": "on" the plugin
+# shows a window at export: the slot for each tool (IFS slot, or head on the
+# Creator 5), bed mesh, timelapse and Auto PA. "Print" sends the file itself
+# the way Zmod's own Moonraker does (upload, the print_leveling and
+# print_autopa settings, /printer/print/start with tools=), then stops
+# OrcaSlicer's own upload so the file is not sent twice. "Save only" writes
+# the file as before; the printer's Zmod dialog then picks the slots.
+
+HTTP_ERRORS = (OSError, ValueError, KeyError, LookupError)
+FRAME_CMD = 'TIMELAPSE_TAKE_FRAME'
+# Redmean RGB distance above which two colors count as different
+FAR_COLOR = 150
+
+
+def _rgb(text):
+    text = (text or '').strip().lstrip('#')
+    if len(text) not in (6, 8):
+        return None
+    try:
+        v = int(text[:6], 16)
+    except ValueError:
+        return None
+    return (v >> 16 & 0xff, v >> 8 & 0xff, v & 0xff)
+
+
+def _hex(rgb):
+    return '#%02X%02X%02X' % rgb if rgb else ''
+
+
+def _color_gap(a, b):
+    if a is None or b is None:
+        return None
+    mean = (a[0] + b[0]) / 2.0
+    dr, dg, db = a[0] - b[0], a[1] - b[1], a[2] - b[2]
+    return math.sqrt((2 + mean / 256) * dr * dr + 4 * dg * dg
+                     + (2 + (255 - mean) / 256) * db * db)
+
+
+def _base_material(name):
+    # 'PLA-CF' and 'PLA+' are kinds of PLA, 'PETG-HF' of PETG
+    name = (name or '').strip().upper()
+    for sep in '-+ _':
+        name = name.split(sep, 1)[0]
+    return name
+
+
+def material_fit(want, have):
+    """0 same material, 1 same base material, 2 slot material unknown,
+    3 different."""
+    want, have = (want or '').strip().upper(), (have or '').strip().upper()
+    if not have:
+        return 2
+    if not want or want == have:
+        return 0
+    if _base_material(want) == _base_material(have):
+        return 1
+    return 3
+
+
+def pick_slots(filaments, slots):
+    """tool -> slot id: for each tool the loaded slot whose material fits
+    best, then the nearest color. A close color of the same base material
+    beats a far color of the exact material. The slot with the tool's own
+    number wins a tie, like Zmod's default map.
+    filaments: tool -> (material, rgb); slots: list of slot dicts."""
+    picks = {}
+    for tool, (material, color) in filaments.items():
+        best = None
+        for slot in slots:
+            if not slot['loaded']:
+                continue
+            fit = material_fit(material, slot['material'])
+            gap = _color_gap(color, slot['rgb'])
+            key = (0 if fit <= 1 else fit,
+                   gap is not None and gap > FAR_COLOR, fit,
+                   gap if gap is not None else 1000.0,
+                   slot['id'] != tool + 1)
+            if best is None or key < best[0]:
+                best = (key, slot['id'])
+        if best is not None:
+            picks[tool] = best[1]
+    return picks
+
+
+def file_filaments(lines):
+    """(tools used in order of the T lines, tool -> (material, rgb))."""
+    tools, colors, types = [], [], []
+    for raw in lines:
+        line = raw.strip()
+        if not line:
+            continue
+        if line[0] in 'Tt':
+            index = _tool_index(line.casefold())
+            if index is not None and index not in tools:
+                tools.append(index)
+        elif line.startswith('; filament_colour ='):
+            colors = [c.strip() for c in line.partition('=')[2].split(';')]
+        elif line.startswith('; filament_type ='):
+            types = [t.strip() for t in line.partition('=')[2].split(';')]
+    tools = sorted(tools) or [0]
+    return tools, {t: (types[t] if t < len(types) else '',
+                       _rgb(colors[t]) if t < len(colors) else None)
+                   for t in tools}
+
+
+def file_facts(lines):
+    """Thumbnail (largest PNG as a data URL), print time, grams per tool
+    and in all, for the window."""
+    facts = {'thumbnail': None, 'time': None, 'total': None, 'grams': []}
+    best, buf, size = 0, None, 0
+    for line in lines:
+        s = line.strip()
+        if s.startswith('; thumbnail begin '):
+            dims = s.split()[3].split('x') if len(s.split()) > 3 else []
+            try:
+                size = int(dims[0]) * int(dims[1])
+            except (ValueError, IndexError):
+                size = 0
+            buf = [] if 0 < size <= 1024 * 1024 else None
+        elif buf is not None:
+            if s.startswith('; thumbnail end'):
+                data = ''.join(buf)
+                if size > best and data.startswith('iVBORw0KGgo'):
+                    facts['thumbnail'], best = 'data:image/png;base64,' + data, size
+                buf = None
+            elif len(buf) < 20000:
+                buf.append(s[1:].strip())
+            else:
+                buf = None
+        elif s.startswith('; estimated printing time (normal mode) ='):
+            facts['time'] = s.partition('=')[2].strip()
+        elif s.startswith('; total filament used [g] ='):
+            try:
+                facts['total'] = float(s.partition('=')[2])
+            except ValueError:
+                pass
+        elif s.startswith('; filament used [g] ='):
+            for v in s.partition('=')[2].replace(';', ',').split(','):
+                try:
+                    facts['grams'].append(float(v))
+                except ValueError:
+                    facts['grams'].append(None)
+    return facts
+
+
+def set_timelapse_frames(lines, on):
+    """Adds TIMELAPSE_TAKE_FRAME after each ;LAYER_CHANGE (on) or removes
+    the frame lines (off). A file that has frames already keeps them."""
+    def is_frame(line):
+        return line.strip().upper().startswith(FRAME_CMD)
+    if not on:
+        return [l for l in lines if not is_frame(l)]
+    if any(is_frame(l) for l in lines):
+        return lines
+    out = []
+    for line in lines:
+        out.append(line)
+        if line.startswith(';LAYER_CHANGE'):
+            out.append(FRAME_CMD)
+    return out
+
+
+def printer_url(config, ctx=None):
+    url = (config.get('printer_url') or '').strip()
+    if not url and ctx is not None:
+        try:
+            url = (ctx.config_value('print_host') or '').strip()
+        except Exception:
+            url = ''
+    if url and '://' not in url:
+        url = 'http://' + url
+    return url.rstrip('/')
+
+
+def ask_host_access(url):
+    """OrcaSlicer asks the user once per URL it has not seen; a grant for
+    the bare scheme://host covers every path on it. Asking for that first
+    means one prompt per printer. Does nothing outside OrcaSlicer."""
+    import urllib.parse
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ''
+    if ':' in host:
+        host = '[%s]' % host
+    sys.audit('urllib.Request', '%s://%s' % (parts.scheme, host), None, {}, 'GET')
+
+
+def http_json(url, timeout, data=None, headers=None):
+    import urllib.request
+    req = urllib.request.Request(url, data=data, headers=headers or {},
+                                 method='POST' if data is not None else 'GET')
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r).get('result')
+
+
+def query_zmod(url, timeout, get=http_json):
+    """What the window needs from the printer:
+    {"slots": [{"id", "material", "rgb", "loaded"}], "display": the
+     Flashforge screen runs, "c5": Creator 5 (Auto PA), "leveling",
+     "autopa": the saved settings, "state": print_stats state,
+     "afc": full AFC maps the tools itself, "timelapse": None (no
+     moonraker-timelapse) or its "enabled" setting}."""
+    import urllib.parse
+    names = ('zmod_color', 'save_variables', 'print_stats',
+             'gcode_macro _CLIENT_VARIABLE', 'AFC_extruder extruder')
+    status = get('%s/printer/objects/query?%s' % (url, '&'.join(
+        urllib.parse.quote(n) for n in names)), timeout)['status']
+    zc = status.get('zmod_color')
+    if not zc:
+        raise LookupError('the printer reports no zmod_color; is it on Zmod?')
+    saved = (status.get('save_variables') or {}).get('variables') or {}
+    client = status.get('gcode_macro _CLIENT_VARIABLE') or {}
+    slots = []
+    for slot in zc.get('slots') or []:
+        try:
+            sid = int(slot.get('ID'))
+        except (TypeError, ValueError):
+            continue
+        slots.append({'id': sid, 'material': (slot.get('Material') or '').strip(),
+                      'rgb': _rgb(slot.get('HEX')),
+                      'loaded': bool(slot.get('hasFilament', True))})
+    printer = {
+        'slots': slots, 'display': bool(zc.get('display')),
+        'c5': bool(client.get('c5pro')),
+        'leveling': 1 if saved.get('print_leveling') == 1 else 0,
+        'autopa': 1 if saved.get('print_autopa') == 1 else 0,
+        'state': (status.get('print_stats') or {}).get('state') or '',
+        'afc': 'AFC_extruder extruder' in status,
+        'timelapse': None,
+    }
+    try:
+        printer['timelapse'] = bool(get(url + '/machine/timelapse/settings',
+                                        timeout).get('enabled'))
+    except Exception:
+        pass  # no moonraker-timelapse: no timelapse box
+    return printer
+
+
+def window_job(title, tools, filaments, facts, printer, config):
+    """What the window shows: the file's tools, the printer's slots, the
+    pick per tool, how well each slot fits each tool, and the options."""
+    slots = printer['slots']
+    head = printer['c5']
+    job = {
+        'title': title, 'thumbnail': facts['thumbnail'], 'time': facts['time'],
+        'total': facts['total'], 'source': 'heads' if head else 'IFS slots',
+        'map': not printer['afc'], 'display': printer['display'],
+        'busy': printer['state'] in ('printing', 'paused'),
+        'filaments': [], 'slots': [], 'fit': {}, 'picks': {}, 'options': {},
+    }
+    for s in slots:
+        job['slots'].append({
+            'id': str(s['id']),
+            'label': ('Head T%d' % (s['id'] - 1)) if head else 'Slot %d' % s['id'],
+            'material': s['material'], 'color': _hex(s['rgb']),
+            'loaded': s['loaded']})
+    picks = pick_slots(filaments, slots)
+    grams = facts['grams']
+    for t in tools:
+        material, color = filaments[t]
+        job['filaments'].append({'tool': t, 'material': material, 'color': _hex(color),
+                                 'grams': grams[t] if t < len(grams) else None})
+        job['fit'][str(t)] = {}
+        for s in slots:
+            gap = _color_gap(color, s['rgb'])
+            job['fit'][str(t)][str(s['id'])] = [material_fit(material, s['material']),
+                                                gap is not None and gap > FAR_COLOR]
+        job['picks'][str(t)] = str(picks[t]) if t in picks else None
+    job['options']['level'] = {'value': bool(printer['leveling'])}
+    if printer['timelapse'] is not None:
+        last = config.get('timelapse')
+        job['options']['timelapse'] = {
+            'value': bool(printer['timelapse'] if last is None else last)}
+    if head:
+        job['options']['autopa'] = {'value': bool(printer['autopa'])}
+    return job
+
+
+def upload_file(url, name, data, timeout, post=http_json):
+    """Moonraker upload into gcodes/ without starting it."""
+    import uuid
+    boundary = 'zmod' + uuid.uuid4().hex
+    safe = name.replace('"', '')
+    body = b''.join((
+        ('--%s\r\nContent-Disposition: form-data; name="root"\r\n\r\ngcodes\r\n'
+         % boundary).encode(),
+        ('--%s\r\nContent-Disposition: form-data; name="file"; filename="%s"\r\n'
+         'Content-Type: application/octet-stream\r\n\r\n' % (boundary, safe)).encode('utf-8'),
+        data, ('\r\n--%s--\r\n' % boundary).encode()))
+    post(url + '/server/files/upload', timeout, body,
+         {'Content-Type': 'multipart/form-data; boundary=' + boundary})
+
+
+def start_print(url, name, data, choice, printer, timeout, post=http_json):
+    """Sends the file and starts it with the window's choices, as Zmod's
+    Moonraker does for /printer/print/start tools=. Returns a summary."""
+    import urllib.parse
+    upload_file(url, name, data, max(timeout, 60), post)
+    script = ['SAVE_VARIABLE VARIABLE=print_leveling VALUE=%d' % int(bool(choice['level']))]
+    if printer['c5']:
+        script.append('SAVE_VARIABLE VARIABLE=print_autopa VALUE=%d'
+                      % int(bool(choice['autopa'])))
+    post(url + '/printer/gcode/script?script=' + urllib.parse.quote('\n'.join(script)),
+         timeout, b'')
+    if printer['timelapse'] is not None and choice['timelapse'] is not None:
+        try:
+            post(url + '/machine/timelapse/settings', timeout,
+                 json.dumps({'enabled': bool(choice['timelapse'])}).encode(),
+                 {'Content-Type': 'application/json'})
+        except Exception:
+            pass  # a timelapse is not worth stopping the print over
+    query = {'filename': name}
+    slots = choice['slots']
+    if slots:
+        query['tools'] = ','.join(str(slots.get(t, ''))
+                                  for t in range(max(slots) + 1))
+    start = url + '/printer/print/start?' + urllib.parse.urlencode(query)
+    # Zmod answers once PRINT_ZCOLOR has homed, heated and run Auto PA,
+    # which outlasts any sane timeout: no answer in time means it started.
+    import socket
+    try:
+        post(start, max(timeout, 10), b'')
+    except socket.timeout:
+        pass
+    except OSError as e:
+        if 'timed out' not in str(e):
+            raise
+    return ', '.join('T%d->%d' % (t, s) for t, s in sorted(slots.items()))
+
+
+WINDOW_HTML = r"""<!doctype html>
+<html><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root{--bg:#f6f7f8;--card:#fff;--fg:#1d2125;--dim:#5f6b76;--line:#d9dee3;
+--accent:#009688;--warn:#b26a00;--bad:#c62828;--btn:#e9edf0}
+@media (prefers-color-scheme:dark){:root{--bg:#232629;--card:#2d3135;
+--fg:#e8eaed;--dim:#9aa4ad;--line:#41474d;--accent:#26a69a;--warn:#ffb74d;
+--bad:#ef5350;--btn:#393e43}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);
+font:14px/1.4 system-ui,"Segoe UI",sans-serif;display:flex;
+flex-direction:column;height:100vh}
+header{display:flex;gap:14px;align-items:center;padding:16px 18px 8px}
+header img{width:96px;height:96px;object-fit:contain;border-radius:8px;
+background:var(--card);border:1px solid var(--line)}
+h1{font-size:17px;margin:0 0 4px;word-break:break-word}
+.facts{color:var(--dim);font-size:13px}
+main{flex:1;overflow:auto;padding:4px 18px}
+.row{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.4fr);
+gap:10px;align-items:center;background:var(--card);border:1px solid
+var(--line);border-radius:8px;padding:10px 12px;margin:8px 0}
+.tool{display:flex;gap:10px;align-items:center;min-width:0}
+.sw{width:22px;height:22px;border-radius:50%;flex:none;border:1px solid
+var(--line);background:repeating-linear-gradient(45deg,var(--line) 0 3px,
+transparent 3px 6px)}
+.t{font-weight:600}.sub{color:var(--dim);font-size:12px}
+.pick{display:flex;gap:8px;align-items:center;min-width:0}
+select{flex:1;min-width:0;padding:6px 8px;border-radius:6px;border:1px solid
+var(--line);background:var(--bg);color:var(--fg);font:inherit}
+.note{grid-column:1/-1;font-size:12px;color:var(--warn)}
+.note.bad{color:var(--bad)}.note:empty{display:none}
+.info{background:var(--card);border:1px solid var(--line);border-radius:8px;
+padding:10px 12px;margin:8px 0;color:var(--dim);font-size:13px}
+footer{padding:10px 18px 16px;border-top:1px solid var(--line)}
+#status{min-height:18px;font-size:13px;color:var(--dim);margin-bottom:10px;
+white-space:pre-line}#status.bad{color:var(--bad)}
+.opts{display:flex;gap:18px;flex-wrap:wrap;margin-bottom:10px}
+.opts:empty{display:none}
+.opt{display:flex;gap:6px;align-items:flex-start;cursor:pointer}
+.opt .sub{display:block}
+.buttons{display:flex;gap:8px;flex-wrap:wrap}
+.off{display:flex;gap:6px;align-items:center;font-size:13px;color:var(--dim);
+margin-bottom:10px;cursor:pointer}
+button{padding:8px 14px;border-radius:6px;border:1px solid var(--line);
+background:var(--btn);color:var(--fg);font:inherit;cursor:pointer}
+button.primary{background:var(--accent);border-color:var(--accent);
+color:#fff}#save{margin-left:auto}button:disabled{opacity:.5;cursor:default}
+</style></head><body>
+<header><img id="thumb" alt="" hidden><div><h1 id="title"></h1>
+<div class="facts" id="facts"></div></div></header>
+<main id="rows"></main>
+<footer><div class="opts" id="opts"></div>
+<div id="status">Reading the printer...</div>
+<label class="off"><input type="checkbox" id="off"> Don't show this window
+again (turn it back on in the plugin's Config)</label>
+<div class="buttons">
+<button id="cancel">Cancel</button><button id="refresh">Refresh</button>
+<button id="save" title="Write the file only; Zmod's dialog on the printer picks the slots">Save only</button>
+<button id="print" class="primary" disabled title="Send the file to the printer and start it with these choices">Print</button></div>
+</footer>
+<script>
+let job=null,sel={},opt={},busy=true;
+const $=id=>document.getElementById(id);
+function post(m){window.orca.postMessage(m);}
+function el(tag,cls,text){const e=document.createElement(tag);
+if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;}
+function sw(c){const e=el('span','sw');if(c)e.style.background=c;return e;}
+function slot(id){return job.slots.find(s=>s.id===id);}
+function slotText(s){return s.label+' · '+(s.material||'type not set')+
+(s.color?' '+s.color:'')+(s.loaded?'':' · empty');}
+function render(){
+ if(!job)return;
+ $('title').textContent=job.title;
+ const f=[];if(job.time)f.push(job.time);
+ if(job.total!=null)f.push(job.total.toFixed(1)+' g');
+ f.push(job.filaments.length+' tool'+(job.filaments.length>1?'s':'')+
+ (job.map?' → '+job.source:''));$('facts').textContent=f.join(' · ');
+ if(job.thumbnail){$('thumb').src=job.thumbnail;$('thumb').hidden=false;}
+ const rows=$('rows');rows.replaceChildren();
+ let ok=true;
+ if(!job.map)rows.append(el('div','info','AFC maps the lanes on this printer.'));
+ if(job.map&&job.display)rows.append(el('div','info',
+  'Flashforge screen is on: Zmod hands the print and the map to its app.'));
+ if(job.map&&job.filaments.some(f=>f.tool>3)&&job.display){ok=false;
+  rows.append(el('div','info','The Flashforge screen takes only T0-T3.'));}
+ for(const f of (job.map?job.filaments:[])){
+  const t=String(f.tool),row=el('div','row'),tool=el('div','tool');
+  const info=el('div');info.append(el('div','t','T'+f.tool),
+  el('div','sub',(f.material||'?')+(f.color?' '+f.color:'')+
+  (f.grams!=null?' · '+f.grams.toFixed(1)+' g':'')));
+  tool.append(sw(f.color),info);
+  const pick=el('div','pick'),s=el('select');
+  const none=el('option',null,'Choose...');none.value='';s.append(none);
+  for(const l of job.slots){const o=el('option',null,slotText(l));o.value=l.id;
+   o.disabled=!l.loaded;s.append(o);}
+  s.value=sel[t]||'';s.disabled=busy;
+  s.onchange=()=>{sel[t]=s.value||null;render();};
+  const cur=sel[t]?slot(sel[t]):null;pick.append(sw(cur&&cur.color),s);
+  const note=el('div','note');
+  if(!cur){note.textContent='Pick a loaded '+(job.source==='heads'?'head':'slot');
+   note.className='note bad';ok=false;}
+  else{const fit=job.fit[t][sel[t]]||[0,false],w=[];
+   if(fit[0]===3)w.push('Material differs: '+(f.material||'?')+' → '+cur.material);
+   else if(fit[0]===1)w.push('Same family: '+cur.material);
+   else if(fit[0]===2)w.push('Material not set on the printer');
+   if(fit[1])w.push('Color differs');note.textContent=w.join(' · ');}
+  row.append(tool,pick,note);rows.append(row);}
+ const box=$('opts');box.replaceChildren();
+ const o=job.options||{};
+ function check(key,text,sub){const l=el('label','opt'),c=el('input');
+  c.type='checkbox';c.checked=!!opt[key];c.disabled=busy;
+  c.onchange=()=>{opt[key]=c.checked;render();};
+  const t=el('span',null,text);t.append(el('span','sub',sub));
+  l.append(c,t);box.append(l);}
+ if(o.level)check('level','Bed mesh before printing','Zmod\u2019s print_leveling');
+ if(o.timelapse)check('timelapse','Timelapse','A frame at every layer');
+ if(o.autopa)check('autopa','Auto PA','Calibrate pressure advance per head');
+ if(job.busy){ok=false;}
+ $('print').disabled=busy||!ok;$('save').disabled=busy;$('refresh').disabled=busy;
+ if(!busy)$('status').textContent=job.busy?'The printer is busy: Save only, or wait and Refresh.':
+  ok?'Print sends the file and starts it. Save only writes the file.':
+  'Fix the marked tools first, or Save only.';
+}
+window.orca.onMessage(m=>{
+ if(m.kind==='job'){job=m.job;sel=Object.assign({},job.picks);
+  opt={};for(const k in (job.options||{}))opt[k]=job.options[k].value;busy=false;
+  $('status').className='';render();}
+ else if(m.kind==='progress'){$('status').className='';$('status').textContent=m.text;}
+ else if(m.kind==='error'){busy=false;render();$('status').textContent=m.text;
+  $('status').className='bad';}
+});
+function answer(action){busy=true;render();
+ post({action:action,selection:job&&job.map?sel:{},options:opt,review_off:$('off').checked});}
+$('print').onclick=()=>{answer('print');$('status').textContent='Sending to the printer...';};
+$('save').onclick=()=>answer('save');
+$('cancel').onclick=()=>post({action:'cancel'});
+$('refresh').onclick=()=>{busy=true;render();$('status').textContent='Reading the printer...';
+ post({action:'refresh'});};
+post({action:'ready'});setInterval(()=>post({action:'heartbeat'}),1000);
+</script></body></html>
+"""
+
+
+def run_window(ui, job, refresh, on_print, cancelled=lambda: False, stall=20.0,
+               save=None):
+    """Shows the window on the plugin's worker thread (its callbacks only
+    queue messages). Returns ("print", summary), ("save", options) or
+    ("cancel", reason).
+    on_print(answer) sends the file; an exception is shown in the window,
+    which stays open. save(changes) stores plugin settings."""
+    import queue
+    import threading
+    import time
+    messages = queue.Queue()
+    closed = threading.Event()
+    beat = [time.monotonic()]
+
+    def on_message(m):
+        if isinstance(m, dict) and m.get('action') in ('ready', 'heartbeat'):
+            beat[0] = time.monotonic()
+            if m['action'] == 'heartbeat':
+                return
+        messages.put(m)
+    win = ui.create_window(
+        html=WINDOW_HTML, title='Zmod print', width=600,
+        height=min(860, 380 + 80 * len(job['filaments'])),
+        style=ui.WINDOW_MODAL, on_message=on_message, on_close=closed.set)
+    try:
+        while True:
+            if closed.is_set() or not win.is_open():
+                return 'cancel', 'window closed'
+            if cancelled():
+                return 'cancel', 'export cancelled'
+            if time.monotonic() - beat[0] > stall:
+                return 'cancel', 'the window stopped responding'
+            try:
+                m = messages.get(timeout=0.15)
+            except queue.Empty:
+                continue
+            action = m.get('action') if isinstance(m, dict) else None
+            if action == 'ready':
+                win.post({'kind': 'job', 'job': job})
+            elif action == 'refresh':
+                try:
+                    job = refresh()
+                    win.post({'kind': 'job', 'job': job})
+                except Exception as e:
+                    win.post({'kind': 'error', 'text': 'Printer not read: %s' % e})
+            elif action == 'cancel':
+                return 'cancel', 'cancelled in the window'
+            elif action in ('print', 'save'):
+                opts = m.get('options') if isinstance(m.get('options'), dict) else {}
+                sel = m.get('selection') if isinstance(m.get('selection'), dict) else {}
+                answer = {'options': opts, 'selection': sel}
+                changes = {}
+                if m.get('review_off'):
+                    changes['review'] = 'off'
+                if 'timelapse' in opts:
+                    changes['timelapse'] = bool(opts['timelapse'])
+                if action == 'save':
+                    if changes and save is not None:
+                        try:
+                            save(changes)
+                        except Exception:
+                            pass  # the file still goes out
+                    return 'save', answer
+                try:
+                    summary = on_print(answer, lambda text: win.post(
+                        {'kind': 'progress', 'text': text}))
+                except Exception as e:
+                    win.post({'kind': 'error', 'text': 'Not sent: %s' % e})
+                    continue
+                if changes and save is not None:
+                    try:
+                        save(changes)
+                    except Exception:
+                        pass
+                return 'print', summary
+    finally:
+        win.close()
+        # The window goes away later on the GUI thread; don't wait long.
+        end = time.monotonic() + 2
+        while win.is_open() and time.monotonic() < end:
+            time.sleep(0.05)
+
+
+def export_with_window(path, config, process_args, ui_window, ctx=None,
+                       query=None, send=None):
+    """The export with the window. Returns (outcome, message):
+    "print"   the file was written, sent and started;
+    "save"    the file was written (Save only);
+    "cancel"  nothing written, stop the export;
+    "fail"    stop the export (OrcaSlicer blocked a network request);
+    "plain"   no window (printer not read): process the file as before.
+    process_args: the process_gcode arguments after the data.
+    ui_window(job, refresh, on_print) runs the window (see run_window);
+    query and send stand in for query_zmod and start_print in tests."""
+    query = query or query_zmod
+    send = send or start_print
+    with open(path, 'rb') as f:
+        lines = f.read().decode('utf-8', 'surrogateescape').splitlines()
+    tools, filaments = file_filaments(lines)
+    facts = file_facts(lines)
+    url = printer_url(config, ctx)
+    timeout = float(config.get('timeout') or 3)
+    name = os.path.basename(getattr(ctx, 'output_name', '') or path)
+    title = name[:-6] if name.lower().endswith('.gcode') else name
+    if not url:
+        return 'plain', 'no printer address (plugin Config printer_url or the printer preset)'
+    state = {}
+
+    def read():
+        state['printer'] = query(url, timeout)
+        state['job'] = window_job(title, tools, filaments, facts, state['printer'], config)
+        return state['job']
+    try:
+        ask_host_access(url)
+        job = read()
+    except Exception as e:
+        if 'permission' in str(e).lower():
+            # OrcaSlicer blocks a request that needs a new network permission
+            # even when it is granted in the prompt; the next export passes.
+            return 'fail', ('OrcaSlicer asked for network access to the printer (%s). '
+                            'Allow it, then export again' % e)
+        if not isinstance(e, HTTP_ERRORS):
+            raise
+        return 'plain', 'printer %s not read (%s)' % (url, e)
+
+    def write(options):
+        out = lines
+        if 'timelapse' in options and 'timelapse' in state['job']['options']:
+            out = set_timelapse_frames(lines, bool(options['timelapse']))
+        body = ('\n'.join(out) + '\n').encode('utf-8', 'surrogateescape')
+        final = process_gcode(body, *process_args)
+        with open(path, 'wb') as f:
+            f.write(final)
+        return final
+
+    def on_print(answer, progress):
+        printer = state['printer']
+        if printer['state'] in ('printing', 'paused'):
+            raise RuntimeError('the printer is %s' % printer['state'])
+        opts = answer['options']
+        slots = {}
+        if state['job']['map']:
+            for t in tools:
+                s = answer['selection'].get(str(t))
+                if not s:
+                    raise ValueError('T%d has no slot' % t)
+                slots[t] = int(s)
+        final = write(opts)
+        progress('Uploading %s...' % name)
+        choice = {'level': bool(opts.get('level', printer['leveling'])),
+                  'autopa': bool(opts.get('autopa', printer['autopa'])),
+                  'timelapse': opts.get('timelapse'), 'slots': slots}
+        summary = send(url, name, final, choice, printer, timeout)
+        notes = ['bed mesh ' + ('on' if choice['level'] else 'off')]
+        if printer['c5']:
+            notes.append('Auto PA ' + ('on' if choice['autopa'] else 'off'))
+        if choice['timelapse'] is not None and printer['timelapse'] is not None:
+            notes.append('timelapse ' + ('on' if choice['timelapse'] else 'off'))
+        return '%s started on %s (%s)' % (name, url, '; '.join(
+            ([summary] if summary else []) + notes))
+
+    outcome, answer = ui_window(job, read, on_print)
+    if outcome == 'save':
+        write(answer['options'])
+        return 'save', 'file written; the printer\'s Zmod dialog picks the slots'
+    return outcome, answer
+
+
 if orca is not None:
     class ZmodPreprocess(orca.slicing.SlicingPipelineCapabilityBase):
         def get_name(self):
@@ -608,10 +1269,48 @@ if orca is not None:
                 return orca.ExecutionResult.failure(
                     orca.PluginResult.FatalError, 'Bad tolerance: %s' % config['tolerance'])
 
-            process_file(ctx.gcode_path, bool(config['simplify_objects']), tolerance,
-                         bool(config['flashforge_layout']),
-                         bool(config['exclude_prime_tower']))
-            return orca.ExecutionResult.success("zmod_color_data and MD5 added")
+            args = (bool(config['simplify_objects']), tolerance,
+                    bool(config['flashforge_layout']),
+                    bool(config['exclude_prime_tower']))
+            window = self._window(config, ctx)
+            if window is not None:
+                outcome, msg = export_with_window(ctx.gcode_path, config, args, window, ctx)
+                if outcome == 'print':
+                    # Stops OrcaSlicer's own upload: the plugin sent the file.
+                    return orca.ExecutionResult.failure(
+                        orca.PluginResult.RecoverableError,
+                        'Zmod: %s. OrcaSlicer\'s own upload was stopped on '
+                        'purpose, the file is on the printer.' % msg)
+                if outcome in ('cancel', 'fail'):
+                    return orca.ExecutionResult.failure(
+                        orca.PluginResult.RecoverableError, 'Zmod: ' + msg)
+                if outcome == 'save':
+                    return orca.ExecutionResult.success('Zmod: ' + msg)
+                note = '; ' + msg  # 'plain': printer not read, no window
+            else:
+                note = ''
+            process_file(ctx.gcode_path, *args)
+            return orca.ExecutionResult.success("zmod_color_data and MD5 added" + note)
+
+        def _window(self, config, ctx):
+            """The print window when it is on and this OrcaSlicer has plugin
+            windows (orca.host.ui); None processes the file silently."""
+            if str(config.get('review', 'off')).lower() not in ('on', 'true', 'yes', '1'):
+                return None
+            ui = getattr(getattr(orca, 'host', None), 'ui', None)
+            if ui is None or not hasattr(ui, 'create_window'):
+                return None
+
+            def cancelled():
+                try:
+                    return bool(ctx.cancelled())
+                except Exception:
+                    return False
+
+            def save(changes):
+                self.save_config(json.dumps(dict(config, **changes)))
+            return lambda job, refresh, on_print: run_window(
+                ui, job, refresh, on_print, cancelled, save=save)
 
     @orca.plugin
     class ZmodPreprocessPlugin(orca.base):
