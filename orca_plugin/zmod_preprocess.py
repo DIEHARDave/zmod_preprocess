@@ -829,7 +829,9 @@ def query_zmod(url, timeout, get=http_json):
         'leveling': 1 if saved.get('print_leveling') == 1 else 0,
         'autopa': 1 if saved.get('print_autopa') == 1 else 0,
         'state': (status.get('print_stats') or {}).get('state') or '',
-        'afc': 'AFC_extruder extruder' in status,
+        # Klipper answers {} for an object that doesn't exist; Zmod's own
+        # AFC panel (zmod_afc) has no AFC_extruder, full AFC fills it.
+        'afc': bool(status.get('AFC_extruder extruder')),
         'timelapse': None,
     }
     try:
