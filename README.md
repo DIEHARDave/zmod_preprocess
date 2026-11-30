@@ -70,16 +70,24 @@ Once the tower is cancelled, the new tool is no longer primed on it. Klipper res
 With `{"review": "on"}` in the plugin's **Config** tab, the plugin shows a window each time a file is exported or uploaded. The window lists:
 
 - each tool of the file, with the IFS slot it goes to (on the Creator 5, the head). The plugin picks by material, then color, from what Zmod reports for each slot. You can change each pick.
-- **Bed mesh before printing** (Zmod's `print_leveling`).
+- **Bed mesh before printing** (Zmod's `print_leveling`), with **Full bed mesh** or **Adaptive mesh (KAMP)** (Zmod's `use_kamp`).
 - **Timelapse**, when Zmod's Timelapse plugin (moonraker-timelapse) runs. It adds `TIMELAPSE_TAKE_FRAME` after every layer change, or removes those lines.
 - **Auto PA** on the Creator 5 (`print_autopa`).
+- **Cancellable prime tower (experimental)**, when the file has a prime tower. It is the same as `"exclude_prime_tower"` (see above), and the window remembers the last choice.
 
-Zmod applies the slot map, bed mesh and Auto PA when the print starts, before the first line of the file runs. The file itself cannot carry them, so the window has two ways out:
+Zmod applies the slot map, bed mesh and Auto PA when the print starts, before the first line of the file runs, from the start command and from its saved settings. The window has two ways out:
 
-- **Print** sends the file to the printer and starts it with these choices. It works like Zmod's own Moonraker `print/start tools=`: upload, `SAVE_VARIABLE print_leveling` / `print_autopa`, the timelapse setting, then the start with the slot of each tool. OrcaSlicer's own upload is then stopped on purpose, so Orca shows a message instead of uploading the file a second time. The bed mesh and Auto PA choices stay saved on the printer, as with Zmod's own dialog.
-- **Save only** writes the file as before. The timelapse choice still applies. When the print starts, Zmod's dialog on the printer picks the slots.
+- **Continue** (the usual one) lets OrcaSlicer export, upload or print as it always does. Before that, the plugin:
+  - renumbers the tools in the file so that Zmod's default map (T0 to slot 1, T1 to slot 2, ...) puts each one on the slot you picked. For example, T2 on slot 4 becomes T3. The `T` commands, the `T` of `M104`/`M109`, and the per-tool lists (colors, materials, filament use) follow.
+  - saves `print_leveling`, `print_autopa` and the timelapse setting on the printer.
+  - saves `silent=1` and `auto_assign_colors=0` on the printer, if they are set otherwise. With these, a print that starts without a map takes the default map with no dialog. Prints started from Mainsail, Fluidd or the screen follow these settings too.
 
-Other settings: `"printer_url": "http://<printer-ip>"` (empty takes the printer preset's host) and `"timeout": 3` (seconds per request). The window needs an OrcaSlicer build with plugin windows. Orca asks once for network access to the printer. If the printer can't be read, the file is processed without the window. A Moonraker older than Zmod's `tools=` support ignores the map, and Zmod's dialog appears on the printer instead. On printers with full AFC, AFC maps the lanes and the window shows only the options.
+  Two tools on one slot can't be renumbered; use Print now for that.
+- **Print now** sends the file to the printer and starts it with these choices. It works like Zmod's own Moonraker `print/start tools=`: upload, `SAVE_VARIABLE print_leveling` / `print_autopa`, the timelapse setting, then the start with the slot of each tool. OrcaSlicer's own upload is then stopped on purpose, so Orca shows a message instead of uploading the file a second time.
+
+The choices stay saved on the printer, as with Zmod's own dialog, even when the file is only exported.
+
+Other settings: `"printer_url": "http://<printer-ip>"` (empty takes the printer preset's host) and `"timeout": 3` (seconds per request). The window needs an OrcaSlicer build with plugin windows. Orca asks once for network access to the printer. If the printer can't be read, the file is processed without the window. With Print now, a Moonraker older than Zmod's `tools=` support ignores the map, and Zmod's dialog appears on the printer instead. On printers with full AFC, AFC maps the lanes and the window shows only the options.
 
 
 ## Использовались наработки
