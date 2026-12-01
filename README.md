@@ -87,7 +87,7 @@ Zmod applies the slot map, bed mesh and Auto PA when the print starts, before th
 
 The choices stay saved on the printer, as with Zmod's own dialog, even when the file is only exported.
 
-Other settings: `"printer_url": "http://<printer-ip>"` (empty takes the printer preset's host) and `"timeout": 3` (seconds per request). The window needs an OrcaSlicer build with plugin windows. Orca asks once for network access to the printer. If the printer can't be read, the file is processed without the window. With Print now, a Moonraker older than Zmod's `tools=` support ignores the map, and Zmod's dialog appears on the printer instead. On printers with full AFC, AFC maps the lanes and the window shows only the options.
+Other settings: `"printer_url": "http://<printer-ip>"` (used only when the printer preset has no host) and `"timeout": 3` (seconds per request). The window needs an OrcaSlicer build with plugin windows. Orca asks once for network access to the printer. If the printer can't be read, the file is processed without the window. With Print now, a Moonraker older than Zmod's `tools=` support ignores the map, and Zmod's dialog appears on the printer instead. On printers with full AFC (zmod_afc_full), the window lists the AFC lanes with the tool AFC maps to each; Zmod passes the pick on as that tool, so AFC's own map is not changed. Continue relies on Zmod's default map (tool n to the n-th loaded slot), which skips empty slots; when that would miss a pick, Continue is off and Print now, which sends the map with the print, still works.
 
 
 ## Использовались наработки

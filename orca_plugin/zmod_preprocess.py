@@ -28,15 +28,16 @@
 #   "flashforge_layout": true  - false is -no-flashforge-layout
 #   "exclude_prime_tower": false - true is -exclude-prime-tower
 #   "review": "off"            - "on" shows the print window at export: the
-#                                IFS slot (Creator 5: head) for each tool,
+#                                IFS slot (Creator 5: head, full AFC: lane)
+#                                for each tool,
 #                                bed mesh, timelapse, Auto PA (Creator 5).
 #                                Continue renumbers the tools onto the picks,
 #                                stores the choices on the printer and lets
 #                                OrcaSlicer export, upload or print as usual;
 #                                Print now sends and starts the file itself
 #                                and stops OrcaSlicer's own upload
-#   "printer_url": ""          - "http://<printer-ip>"; empty takes the
-#                                printer preset's host
+#   "printer_url": ""          - "http://<printer-ip>", used only when the
+#                                printer preset has no host
 #   "timeout": 3               - seconds for each printer request
 #
 # The window needs an OrcaSlicer with plugin windows (orca.host.ui) and asks
@@ -608,9 +609,9 @@ def process_file(path, simplify=True, tolerance=0.2, flashforge_layout=True,
 # when the print starts, in PRINT_ZCOLOR, before the first line of the file
 # runs, so nothing in the file can set them. With "review": "on" the plugin
 # shows a window at export: the slot for each tool (IFS slot, or head on the
-# Creator 5), bed mesh, timelapse and Auto PA.
-# "Continue" renumbers the tools so Zmod's default map (tool n to slot n+1)
-# lands on the picks, stores print_leveling / print_autopa, the timelapse
+# Creator 5, AFC lane with full AFC), bed mesh, timelapse and Auto PA.
+# "Continue" renumbers the tools so Zmod's default map lands on the picks
+# (where it can: see zmod_default_slot), stores print_leveling / print_autopa, the timelapse
 # setting and, when needed, silent=1 and auto_assign_colors=0 (a print that
 # comes without a map then takes the default map with no dialog), and lets
 # OrcaSlicer carry on with its own export, upload or print.
@@ -854,12 +855,16 @@ def renumber_tools(lines, mapping):
 
 
 def printer_url(config, ctx=None):
-    url = (config.get('printer_url') or '').strip()
-    if not url and ctx is not None:
+    # The plugin config is shared by every printer preset, so the preset's
+    # own host wins; printer_url only fills in for a preset without one.
+    url = ''
+    if ctx is not None:
         try:
             url = (ctx.config_value('print_host') or '').strip()
         except Exception:
             url = ''
+    if not url:
+        url = (config.get('printer_url') or '').strip()
     if url and '://' not in url:
         url = 'http://' + url
     return url.rstrip('/')
@@ -923,6 +928,7 @@ def query_zmod(url, timeout, get=http_json):
         # auto_assign_colors picks by color instead of the default map.
         'silent': saved.get('silent', 0),
         'auto_assign': saved.get('auto_assign_colors', 0),
+        'color_limit': zc.get('color_limit') or 4,
         'state': (status.get('print_stats') or {}).get('state') or '',
         # Klipper answers {} for an object that doesn't exist; Zmod's own
         # AFC panel (zmod_afc) has no AFC_extruder, full AFC fills it.
@@ -934,26 +940,91 @@ def query_zmod(url, timeout, get=http_json):
                                         timeout).get('enabled'))
     except Exception:
         pass  # no moonraker-timelapse: no timelapse box
+    if printer['afc']:
+        printer['lanes'] = query_afc_lanes(url, timeout, get)
     return printer
+
+
+def query_afc_lanes(url, timeout, get=http_json):
+    """Full AFC: [{"name", "material", "rgb", "loaded", "tools"}] per lane,
+    tools = the T numbers AFC's map sends to the lane."""
+    import urllib.parse
+    names = get('%s/printer/objects/query?AFC=lanes' % url,
+                timeout)['status'].get('AFC', {}).get('lanes') or []
+    if not names:
+        return []
+    status = get('%s/printer/objects/query?%s' % (url, '&'.join(
+        urllib.parse.quote('AFC_lane ' + n) for n in names)), timeout)['status']
+    lanes = []
+    for n in names:
+        lane = status.get('AFC_lane ' + n) or {}
+        tools = []
+        for m in lane.get('map') or []:
+            m = str(m).strip().upper()
+            if m[:1] == 'T' and m[1:].isdigit():
+                tools.append(int(m[1:]))
+        lanes.append({'name': n, 'material': (lane.get('material') or '').strip(),
+                      'rgb': _rgb(lane.get('color')),
+                      'loaded': bool(lane.get('prep') or lane.get('tool_loaded')),
+                      'tools': tools})
+    return lanes
+
+
+def afc_slots(lanes, color_limit):
+    """The lanes as picks for Zmod's map. Zmod passes slot s on to AFC as
+    T(s-1), and AFC's map puts that tool on the lane, so a lane's slot is its
+    first mapped tool + 1. Lanes without a tool within Zmod's slot limit
+    can't be picked."""
+    slots, seen = [], set()
+    for lane in lanes:
+        tool = lane['tools'][0] if lane['tools'] else None
+        if tool is None or tool + 1 > color_limit or tool + 1 in seen:
+            continue
+        seen.add(tool + 1)
+        slots.append({'id': tool + 1, 'material': lane['material'], 'rgb': lane['rgb'],
+                      'loaded': lane['loaded'], 'lane': lane['name']})
+    return slots
+
+
+def zmod_default_slot(tool, slots):
+    """The slot Zmod gives a tool when a print comes without a map and
+    without its dialog (silent=1, auto_assign_colors=0): the tool-th loaded
+    slot in order, else the last loaded one (zmod_color.py SET_ZCOLOR)."""
+    loaded = [s['id'] for s in slots if s['loaded']]
+    if not loaded:
+        return 1
+    return loaded[tool] if tool < len(loaded) else loaded[-1]
 
 
 def window_job(title, tools, filaments, facts, printer, config):
     """What the window shows: the file's tools, the printer's slots, the
     pick per tool, how well each slot fits each tool, and the options."""
-    slots = printer['slots']
     head = printer['c5']
+    afc = printer['afc']
+    if afc:
+        slots = afc_slots(printer.get('lanes') or [], printer.get('color_limit') or 4)
+        source = 'AFC lanes'
+    else:
+        slots = printer['slots']
+        source = 'heads' if head else 'IFS slots'
     job = {
         'title': title, 'thumbnail': facts['thumbnail'], 'time': facts['time'],
-        'total': facts['total'], 'source': 'heads' if head else 'IFS slots',
-        'map': not printer['afc'], 'display': printer['display'],
+        'total': facts['total'], 'source': source,
+        'map': bool(slots) or not afc, 'display': printer['display'],
         'busy': printer['state'] in ('printing', 'paused'),
         'filaments': [], 'slots': [], 'fit': {}, 'picks': {}, 'options': {},
-        'zmod': map_settings_needed(printer) if not printer['afc'] else {},
+        'zmod': map_settings_needed(printer),
+        # Zmod's own default map (see zmod_default_slot): Continue only
+        # lands on the picks where it agrees
+        'default': [zmod_default_slot(t, printer['slots']) for t in range(64)],
     }
     for s in slots:
+        if afc:
+            label = '%s (T%d)' % (s['lane'], s['id'] - 1)
+        else:
+            label = ('Head T%d' % (s['id'] - 1)) if head else 'Slot %d' % s['id']
         job['slots'].append({
-            'id': str(s['id']),
-            'label': ('Head T%d' % (s['id'] - 1)) if head else 'Slot %d' % s['id'],
+            'id': str(s['id']), 'label': label,
             'material': s['material'], 'color': _hex(s['rgb']),
             'loaded': s['loaded']})
     picks = pick_slots(filaments, slots)
@@ -1136,7 +1207,8 @@ function render(){
  if(job.thumbnail){$('thumb').src=job.thumbnail;$('thumb').hidden=false;}
  const rows=$('rows');rows.replaceChildren();
  let ok=true;
- if(!job.map)rows.append(el('div','info','AFC maps the lanes on this printer.'));
+ const unit=job.source==='heads'?'head':job.source==='AFC lanes'?'lane':'slot';
+ if(!job.map)rows.append(el('div','info','AFC lanes not read: AFC maps the tools on this printer.'));
  if(job.map&&job.display)rows.append(el('div','info',
   'Flashforge screen is on: Zmod hands the print and the map to its app.'));
  if(job.map&&job.filaments.some(f=>f.tool>3)&&job.display){ok=false;
@@ -1155,7 +1227,7 @@ function render(){
   s.onchange=()=>{sel[t]=s.value||null;render();};
   const cur=sel[t]?slot(sel[t]):null;pick.append(sw(cur&&cur.color),s);
   const note=el('div','note');
-  if(!cur){note.textContent='Pick a loaded '+(job.source==='heads'?'head':'slot');
+  if(!cur){note.textContent='Pick a loaded '+unit;
    note.className='note bad';ok=false;}
   else{const fit=job.fit[t][sel[t]]||[0,false],w=[];
    if(fit[0]===3)w.push('Material differs: '+(f.material||'?')+' → '+cur.material);
@@ -1184,19 +1256,24 @@ function render(){
  let dup=false;if(job.map){const used={};
   for(const f of job.filaments){const s=sel[String(f.tool)];
    if(s&&used[s])dup=true;if(s)used[s]=1;}}
- if(dup)rows.append(el('div','info','Two tools share one '+
-  (job.source==='heads'?'head':'slot')+': Continue can’t renumber them, Print now can.'));
+ if(dup)rows.append(el('div','info','Two tools share one '+unit+
+  ': Continue can’t renumber them, Print now can.'));
+ // Continue relies on Zmod's default map, which skips empty slots
+ let off=false;if(job.map&&!dup)for(const f of job.filaments){const s=sel[String(f.tool)];
+  if(s&&job.default&&String(job.default[Number(s)-1])!==s)off=true;}
+ if(off)rows.append(el('div','info','Zmod’s default map skips empty slots, so Continue '+
+  'can’t reach these picks. Print now sends the map with the print.'));
  const z=Object.keys(job.zmod||{});
  if(job.map&&z.length)rows.append(el('div','info','Continue also sets Zmod to start '+
   'prints without its color dialog, on the default map ('+
   z.map(k=>k+'='+job.zmod[k]).join(', ')+'). Prints started on the printer follow it too.'));
- const printOk=ok&&!job.busy,contOk=ok&&!dup;
+ const printOk=ok&&!job.busy,contOk=ok&&!dup&&!off;
  $('print').disabled=busy||!printOk;$('cont').disabled=busy||!contOk;
  $('refresh').disabled=busy;
  if(!busy)$('status').textContent=!ok?'Fix the marked tools first.':
   (job.busy?'The printer is busy, so Print now is off. ':'')+
   'Continue lets OrcaSlicer export, upload or print as usual'+
-  (dup?' (not with two tools on one '+(job.source==='heads'?'head':'slot')+')':'')+'.';
+  (dup?' (not with two tools on one '+unit+')':off?' (not with these picks)':'')+'.';
 }
 window.orca.onMessage(m=>{
  if(m.kind==='job'){job=m.job;sel=Object.assign({},job.picks);
@@ -1243,8 +1320,9 @@ def window_height(job):
     if job.get('map'):
         height += 66 * len(job['filaments'])
         height += 60 * sum(bool(x) for x in (job.get('zmod'), job.get('display')))
+        height += 50                        # room for the Continue note
     else:
-        height += 50                        # "AFC maps the lanes"
+        height += 50                        # "AFC lanes not read"
     others = sum(k in opts for k in ('timelapse', 'autopa', 'tower'))
     # the first two options share a row; the mesh type adds to the first
     if 'level' in opts:
@@ -1430,6 +1508,11 @@ def export_with_window(path, config, process_args, ui_window, ctx=None,
         if len(set(slots.values())) < len(slots):
             raise ValueError('two tools share one slot; use Print now')
         renumber = {t: s - 1 for t, s in slots.items()}
+        for t, n in renumber.items():
+            got = zmod_default_slot(n, printer['slots'])
+            if got != slots[t]:
+                raise ValueError("Zmod's default map would put T%d on slot %d, not %d "
+                                 '(it skips empty slots); use Print now' % (t, got, slots[t]))
         if slots:
             choice['zmod'] = map_settings_needed(printer)
         progress('Writing the settings to the printer...')
